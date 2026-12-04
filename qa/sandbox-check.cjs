@@ -6,8 +6,10 @@ const { chromium, expect } = require(process.env.AI_TEAM_E2E_PLAYWRIGHT);
 const base = process.env.AI_TEAM_E2E_BASE;
 const mode = process.env.AI_TEAM_E2E_MODE;
 const output = process.env.AI_TEAM_E2E_OUTPUT;
+const modeResults = path.resolve('nextjs-dynamic-api-manager', 'test-results', `sandbox-${mode}`);
 const cases = [];
 fs.mkdirSync(output, { recursive: true });
+fs.mkdirSync(modeResults, { recursive: true });
 
 async function list(suffix) {
   const response = await fetch(`${base}/${suffix}`, { signal: AbortSignal.timeout(15000) });
@@ -25,12 +27,20 @@ async function scenario(name, action) {
 }
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({ locale: 'zh-TW', serviceWorkers: 'block' });
-  const page = await context.newPage();
-  const errors = [];
-  page.on('pageerror', e => errors.push(e.message));
+  let browser;
+  let context;
+  let page;
+  let primaryError;
   try {
+    browser = await chromium.launch({ headless: true });
+    context = await browser.newContext({
+      locale: 'zh-TW',
+      serviceWorkers: 'block',
+      recordVideo: { dir: modeResults },
+    });
+    page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
     const [endpoints, controllers] = await Promise.all([list('ws/getEndpoints'), list('api/getControllers')]);
     if (mode !== 'main') {
       assert.equal(endpoints.length, 3);
@@ -81,12 +91,37 @@ async function scenario(name, action) {
       await check('rf');
       assert.deepEqual(errors, [], 'browser runtime errors');
     });
-    await page.screenshot({ path: path.join(output, `${mode}-passed.png`), fullPage: true });
+    const screenshot = await page.screenshot({ fullPage: true });
+    fs.writeFileSync(path.join(output, `${mode}-passed.png`), screenshot);
+    fs.writeFileSync(path.join(modeResults, `${mode}-passed.png`), screenshot);
     fs.writeFileSync(path.join(output, `${mode}.json`), JSON.stringify({ mode, base, scenarios: cases, passed: cases.length }));
   } catch (error) {
-    await page.screenshot({ path: path.join(output, `${mode}-failed.png`), fullPage: true }).catch(() => {});
+    primaryError = error;
+    if (page) {
+      await page.screenshot({ fullPage: true }).then(screenshot => {
+        fs.writeFileSync(path.join(output, `${mode}-failed.png`), screenshot);
+        fs.writeFileSync(path.join(modeResults, `${mode}-failed.png`), screenshot);
+      }).catch(() => {});
+    }
     throw error;
   } finally {
-    await browser.close();
+    let closeError;
+    if (context) {
+      try {
+        await context.close();
+      } catch (error) {
+        closeError = error;
+        console.error(`SANDBOX_CONTEXT_CLOSE_FAILED ${error.message}`);
+      }
+    }
+    if (browser) {
+      try {
+        await browser.close();
+      } catch (error) {
+        closeError ||= error;
+        console.error(`SANDBOX_BROWSER_CLOSE_FAILED ${error.message}`);
+      }
+    }
+    if (!primaryError && closeError) throw closeError;
   }
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
