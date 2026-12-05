@@ -11,14 +11,19 @@ cleanup_resources=false
 copy_e2e_artifacts() {
   local source='nextjs-dynamic-api-manager/test-results'
   local destination="${AI_TEAM_E2E_ARTIFACTS:-}"
-  local file relative
+  local file relative dir
   local -a files=()
   [[ -n "$destination" && -d "$source" ]] || return 0
   mkdir -p -- "$destination" || { echo 'E2E_ARTIFACT_COPY_WARNING create destination failed' >&2; return 0; }
   mapfile -d '' -t files < <(find "$source" -type f \( -name '*.png' -o -name '*.webm' \) -print0)
   for file in "${files[@]}"; do
     relative=${file#"$source"/}
-    mkdir -p -- "$destination/$(dirname "$relative")" || { echo 'E2E_ARTIFACT_COPY_WARNING create subdirectory failed' >&2; continue; }
+    if [[ $relative == */* ]]; then
+      dir=${relative%/*}
+    else
+      dir=.
+    fi
+    mkdir -p -- "$destination/$dir" || { echo 'E2E_ARTIFACT_COPY_WARNING create subdirectory failed' >&2; continue; }
     cp -- "$file" "$destination/$relative" || echo 'E2E_ARTIFACT_COPY_WARNING copy failed' >&2
   done
 }
