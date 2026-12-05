@@ -132,7 +132,9 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 
 Runner 直接以 Chromium 開啟已部署的管理介面，以真實清單 API 比對側欄筆數、頁面統計與各列識別，並做並行 API 查詢與反覆切頁。沒有 page.route、API Mock 或 Next.js 本機預覽。
 
-固定 3 筆 SOAP、4 筆 RESTful 及 RESTful 0 筆的邊界資料，使用沙箱內同一個 immutable 應用映像及獨立的暫存 PostgreSQL 容器驗證；不清空或改寫既有服務資料。零筆情境除了檢查側欄數字與無資料列，也要確認 RESTful 頁面標題及空清單訊息已顯示。暫存容器／網路由本次作業命名，結束時清除；截圖、各情境 JSON 與失敗紀錄留在目標的專案 e2e-runs 目錄。main、fixtures、zero 三份原始 JSON 也會在固定執行器 stdout 中逐份輸出，每份附上 SHA-256、預期 HEAD 與已核對的部署建置指紋，並遮蔽 URL 中可能出現的使用者資訊。這些隔離資料情境與主服務的唯讀驗證分開記錄。
+固定 3 筆 SOAP、4 筆 RESTful 及 RESTful 0 筆的邊界資料，使用沙箱內同一個 immutable 應用映像及獨立的暫存 PostgreSQL 容器驗證；不清空或改寫既有服務資料。零筆情境除了檢查側欄數字與無資料列，也要確認 RESTful 頁面標題及空清單訊息已顯示。暫存容器／網路由本次作業命名，結束時清除；既有截圖、各情境 JSON 與失敗紀錄仍留在目標的專案 e2e-runs 目錄。main、fixtures、zero 三份原始 JSON 也會在固定執行器 stdout 中逐份輸出，每份附上 SHA-256、預期 HEAD 與已核對的部署建置指紋，並遮蔽 URL 中可能出現的使用者資訊。這些隔離資料情境與主服務的唯讀驗證分開記錄。
+
+沙箱瀏覽器程式另把每個模式的 PNG 截圖與 WebM 錄影寫入 `nextjs-dynamic-api-manager/test-results/sandbox-main/`、`sandbox-fixtures/`、`sandbox-zero/`；先關閉 browser context，待錄影完成寫入後才關閉 browser。`qa/sandbox-e2e.sh` 不論成功或失敗都會執行結束處理：若 `AI_TEAM_E2E_ARTIFACTS` 已設定且非空，只把 `test-results` 下的 `.png`、`.webm` 依原相對子目錄複製到指定目錄；未設定、空字串或來源目錄不存在時略過。複製或清理發生錯誤不會覆蓋原本的測試結束碼，其他副檔名也不會複製。
 
 只有所有斷言通過，才輸出 `AI_TEAM_SANDBOX_E2E_PASS <完整提交> <實際通過情境數>`。截圖不能取代斷言，亦不以本 Runner 取代既有單元測試或「移除世代檢查後應失敗」的獨立反例證據。測試固定路徑由 source-paths 限縮，不傳 Windows tools 或建置快取。
 

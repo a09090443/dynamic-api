@@ -23,6 +23,7 @@ export default defineConfig({
     serviceWorkers: 'block',
     trace: 'retain-on-failure',
     screenshot: 'on',
+    video: 'on',
   },
   projects: [
     {

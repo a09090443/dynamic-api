@@ -93,7 +93,7 @@ flowchart LR
 | 設定 | `playwright.config.ts`：只有 chromium；`webServer` 以 `DYNAMIC_API_E2E=1` 執行 `npm run build && npm run start -- --hostname 127.0.0.1 --port 3100`，`reuseExistingServer: false`；`baseURL` 為 `http://127.0.0.1:3100/dynamic-api/`。`webServer` 另設 `NEXT_PUBLIC_API_URL=http://127.0.0.1:3100`，只在頁面從含 `:3000` 的網址開啟時生效，供 `e2e/origin.spec.ts` 區分 API 來源與瀏覽器網址 |
 | 目錄 | `e2e/pages.spec.ts`（首頁、Endpoint、RESTful、Mock 回應的開啟與列表）、`e2e/restful-form.spec.ts`（RESTful 新增表單成功與驗證失敗）、`e2e/shell.spec.ts`（側欄、麵包屑、連線狀態、窄螢幕）、`e2e/endpoint.spec.ts`（統計、搜尋、篩選、分頁、資料狀態、啟停與復原、批次、刪除確認）、`e2e/response.spec.ts`（資訊卡、呼叫位址、編輯面板、驗證、格式化、儲存失敗、儲存進行中的鎖定、刪除、啟停）、`e2e/wsdl.spec.ts`（來源互斥、驗證、`wsdlUrl` multipart、下載、網址與檔案兩種模式的 204／500／網路錯誤、轉換中鎖定輸入）、`e2e/origin.spec.ts`（以 `http://localhost:3000` 開頁、API 送往 `127.0.0.1:3100`，確認頂列主機、呼叫位址與剪貼簿都用瀏覽器網址）、`e2e/restful.spec.ts`（樣式一致與啟停、刪除）、`e2e/fixtures/`（假資料、攔截夾具與共用輔助函式）。各規格以 `page.on('dialog')` 確認沒有瀏覽器原生對話框 |
 | 隔離 | `e2e/fixtures/mock-api.ts` 是自動套用的夾具，在任何 `page.goto` 前以 `page.route` 註冊：`/dynamic-api/ws`、`/dynamic-api/api`、`/dynamic-api/common` 一律回傳固定的 `{code, message, data}`，未定義的 API 回 `code=500` 且不轉送；個別測試可用 `mockApi.set` 改為自訂 HTTP 狀態、純文字或二進位本文、延遲或中斷連線，並由 `calls` 核對查詢字串與 multipart 原文；API 回應帶 `Access-Control-Allow-Origin` 並直接回覆 CORS 預檢，供跨來源測試使用；非 `127.0.0.1:3100` 的請求一律中止（`origin.spec.ts` 另把 `localhost:3000` 的頁面請求轉給測試伺服器）。測試不會連到真的後端或外部網站 |
-| 輸出 | `test-results/`（每個測試的 PNG 截圖、失敗時保留的 trace）、`playwright-report/`（HTML 報告），兩者都不進版控、不受 ESLint 檢查 |
+| 輸出 | `test-results/`（每個測試的 PNG 截圖、WebM 錄影，以及失敗時保留的 trace）、`playwright-report/`（HTML 報告），兩者都不進版控、不受 ESLint 檢查 |
 
 固定埠不用 3000：`config/config.ts` 在網址含 `:3000` 時改用 `NEXT_PUBLIC_API_URL`，API 就不會走同源路徑而無法攔截。
 

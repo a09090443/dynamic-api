@@ -1,9 +1,55 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+state=''
+run=''
+output=''
+name=''
+work=''
+cleanup_resources=false
+
+copy_e2e_artifacts() {
+  local source='nextjs-dynamic-api-manager/test-results'
+  local destination="${AI_TEAM_E2E_ARTIFACTS:-}"
+  local file relative dir
+  local -a files=()
+  [[ -n "$destination" && -d "$source" ]] || return 0
+  mkdir -p -- "$destination" || { echo 'E2E_ARTIFACT_COPY_WARNING create destination failed' >&2; return 0; }
+  mapfile -d '' -t files < <(find "$source" -type f \( -name '*.png' -o -name '*.webm' \) -print0)
+  for file in "${files[@]}"; do
+    relative=${file#"$source"/}
+    if [[ $relative == */* ]]; then
+      dir=${relative%/*}
+    else
+      dir=.
+    fi
+    mkdir -p -- "$destination/$dir" || { echo 'E2E_ARTIFACT_COPY_WARNING create subdirectory failed' >&2; continue; }
+    cp -- "$file" "$destination/$relative" || echo 'E2E_ARTIFACT_COPY_WARNING copy failed' >&2
+  done
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT TERM INT
+  set +e
+  copy_e2e_artifacts
+  if [[ $cleanup_resources == true ]]; then
+    if (( status != 0 )) && [[ -n "$output" ]]; then docker logs "$name-app" > "$output/fixture-app.log" 2>&1 || true; fi
+    docker rm -fv "$name-app" "$name-pg" >/dev/null 2>&1 || true
+    docker network rm "$name" >/dev/null 2>&1 || true
+    rm -rf -- "$work"
+  fi
+  exit "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
 # This administrator-pinned runner never intercepts an API or starts a Next.js preview server.
 [[ ${AI_TEAM_E2E_EXPECTED_HEAD:-} =~ ^[0-9a-f]{40,64}$ ]] || { echo 'E2E_EXPECTED_HEAD_INVALID'; exit 10; }
 echo 'c2db6bbc22855f6e30b52c855a803bcd06195b7f1abb8f24461465bed09bcf8a  qa/source-fingerprint.py' | sha256sum -c - >/dev/null
-echo '6c9890ee75979b80ca113e2c39622e70b7c1e76dc967d42b4011bb6a026efe3a  qa/sandbox-check.cjs' | sha256sum -c - >/dev/null
+echo 'b8c9593cd0672c97e04de3ceee133f4eed17ee420fe7bc37d229c7062fd1b20f  qa/sandbox-check.cjs' | sha256sum -c - >/dev/null
 state="${AI_TEAM_SANDBOX_HOME:?}/dynamic-api"
 run="${AI_TEAM_OPERATION_ID:?}"
 [[ $run =~ ^[0-9a-f]{32}$ ]] || exit 11
@@ -52,18 +98,7 @@ node qa/sandbox-check.cjs
 name="dynamic-api-e2e-${run:0:12}"
 work="/home/aiteam-docker/.cache/$name"
 install -d -m 755 -o aiteam-docker -g aiteam-docker "$work"
-cleanup() {
-  status=$?
-  trap - EXIT
-  if (( status != 0 )); then docker logs "$name-app" > "$output/fixture-app.log" 2>&1 || true; fi
-  docker rm -fv "$name-app" "$name-pg" >/dev/null 2>&1 || true
-  docker network rm "$name" >/dev/null 2>&1 || true
-  rm -rf -- "$work"
-  exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
+cleanup_resources=true
 python3 - "$work" "$name-pg" <<'PY'
 from pathlib import Path
 import os,secrets,sys
