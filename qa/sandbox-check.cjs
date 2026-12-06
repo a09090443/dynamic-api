@@ -109,7 +109,10 @@ async function scenario(name, action) {
       const fault = await soap(envelope('GetOrder', 'B999'));
       assert.equal(fault.status, 500);
       const faultText = await fault.text();
-      assert.match(faultText, /<faultcode>[^<]*Server<\/faultcode>/);
+      // SOAP 1.1 faultcode may carry namespace declarations and a QName prefix
+      // (e.g. <faultcode xmlns:SOAP-ENV="...">SOAP-ENV:Server</faultcode>); the
+      // local part must still be exactly Server.
+      assert.match(faultText, /<faultcode\b[^>]*>\s*(?:[\w.-]+:)?Server\s*<\/faultcode>/);
       assert.ok(faultText.includes('No active mock response: publishUri=order, method=getOrder, condition=B999'));
     });
     await scenario('real-parallel-lists', async () => {

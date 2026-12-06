@@ -260,6 +260,32 @@ if d.get("code") != 200:
 PY
 }
 
+# Gradle writes fresh ZIP entry timestamps on every `jar` run, so the SHA-256 of
+# the whole archive differs between builds of identical source and would make
+# a second deployment of the same commit look like a conflicting JAR.  Compare
+# a content digest instead: take every file entry (directory entries carry no
+# content), sort by entry name, hash each entry's decompressed bytes, and hash
+# the "name NUL entry-sha256 LF" lines into one SHA-256.  META-INF/MANIFEST.MF
+# is kept because the plain JAR manifest has no build timestamp.  Duplicate
+# entry names or an unreadable archive fail instead of producing a digest.
+jar_content_digest() {
+  python3 - "$1" <<'PY'
+import hashlib,sys,zipfile
+total=hashlib.sha256()
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    names=[info.filename for info in archive.infolist() if not info.is_dir()]
+    if not names or len(names)!=len(set(names)):
+        raise SystemExit("JAR_CONTENT_DIGEST_INVALID: empty archive or duplicate entry names")
+    for name in sorted(names):
+        entry=hashlib.sha256()
+        with archive.open(name) as stream:
+            for chunk in iter(lambda: stream.read(1<<20), b""):
+                entry.update(chunk)
+        total.update(name.encode("utf-8")+b"\0"+entry.hexdigest().encode("ascii")+b"\n")
+print(total.hexdigest())
+PY
+}
+
 if [[ "${reuse_candidate}" != true ]]; then
 if ! command -v java >/dev/null 2>&1 || ! java -version 2>&1 | head -n 1 | grep -Eq 'version "17[.]'; then
   apt-get update -qq
@@ -299,8 +325,11 @@ if grep -Eq '^(BOOT-INF/|com/dynamicapi/)' "${tmp}/order-jar-entries.txt"; then
   echo "ORDER_JAR_INVALID_CONTENT" >&2
   exit 32
 fi
-order_jar_sha256="$(sha256sum "${order_jar}" | awk '{print $1}')"
-echo "ORDER_JAR_READY: sha256=${order_jar_sha256}"
+if ! order_jar_digest="$(jar_content_digest "${order_jar}")"; then
+  echo "ORDER_JAR_DIGEST_FAILED: ${order_jar}" >&2
+  exit 36
+fi
+echo "ORDER_JAR_READY: content_sha256=${order_jar_digest}"
 
 # Build the static management UI with the target's Linux Node.js, because the
 # repository Gradle task references the bundled Windows npm.cmd.  The copy is
@@ -479,9 +508,19 @@ if bad or not row.get("jarFileId") or not row.get("jarFileName"):
 print("true" if row.get("isActive") is True else "false",row["jarFileId"],row["jarFileName"])
 PY
 )
-container_order_sha256="$(docker exec "${container_id}" sha256sum "/data/jars/${order_jar_name}" 2>/dev/null | awk '{print $1}' || true)"
-[[ "${container_order_sha256}" == "${order_jar_sha256}" ]] \
-  || { echo "ORDER_ENDPOINT_CONFLICT: jar digest differs or /data/jars/${order_jar_name} is missing" >&2; exit 34; }
+# Copy the stored JAR out of the container (no unzip/python is assumed there) and digest
+# it with the same algorithm.  A missing file, unreadable archive or different
+# content digest is a conflict; nothing is overwritten, deleted or disabled.
+[[ "${order_jar_name}" != */* && "${order_jar_name}" != .* ]] \
+  || { echo "ORDER_ENDPOINT_CONFLICT: invalid jarFileName=${order_jar_name}" >&2; exit 34; }
+if ! docker cp "${container_id}:/data/jars/${order_jar_name}" "${tmp}/container-order.jar" \
+  || ! container_order_digest="$(jar_content_digest "${tmp}/container-order.jar")"; then
+  echo "ORDER_ENDPOINT_CONFLICT: /data/jars/${order_jar_name} is missing or unreadable" >&2
+  exit 34
+fi
+[[ "${container_order_digest}" == "${order_jar_digest}" ]] \
+  || { echo "ORDER_ENDPOINT_CONFLICT: jar content digest differs (expected=${order_jar_digest} actual=${container_order_digest})" >&2; exit 34; }
+echo "ORDER_JAR_STORED_MATCH: content_sha256=${container_order_digest}"
 if [[ "${order_endpoint_active}" != true ]]; then
   api ORDER_ENDPOINT_ENABLE "${tmp}/order-endpoint-enable.json" "${base_url}/ws/switchWebService?publishUri=order&isActive=true"
 fi

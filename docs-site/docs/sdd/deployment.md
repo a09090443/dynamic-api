@@ -138,7 +138,7 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 | WSDL | `{沙箱入口}/dynamic-api/webservice/order?wsdl` |
 | Mock | `getOrder`／`A001`、`getOrderStatus`／`A001`（管理 API 的 `serviceType` 為 `ENDPOINT`） |
 
-新建 Endpoint 與 Mock 後，腳本會明確啟用並重新查詢，只有唯一一筆且欄位、內容與狀態完全相符才算完成。已存在的 `order` 資料只有在欄位與 JAR SHA-256 完全相符時才會重用；重複、內容衝突或 JAR 不同時會中止，不覆寫既有資料。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault。
+新建 Endpoint 與 Mock 後，腳本會明確啟用並重新查詢，只有唯一一筆且欄位、內容與狀態完全相符才算完成。已存在的 `order` 資料只有在欄位與 JAR 內容摘要完全相符時才會重用；重複、內容衝突或 JAR 內容不同時會中止，不覆寫既有資料。Gradle 每次打包都會寫入新的 ZIP 時間戳記，整個 JAR 檔的 SHA-256 每次都不同，所以不能拿來比對。JAR 內容摘要的算法是：列出所有檔案 entry（目錄 entry 沒有內容，不列入；`META-INF/MANIFEST.MF` 不含建置時間，照常列入），依 entry 名稱排序，各自計算解壓後內容的 SHA-256，再把每筆「名稱、NUL、該 entry 的 SHA-256、換行」依序合併計算一個總 SHA-256。本機剛建好的 JAR 與容器內 `/data/jars/{jarFileName}`（以 `docker cp` 取出）用同一算法比對；容器內缺檔、無法讀取或摘要不同時，以 `ORDER_ENDPOINT_CONFLICT` 及結束碼 34 中止。部署輸出的 `ORDER_JAR_READY` 會顯示 `content_sha256`。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault。
 
 這項保護不是資料庫交易：容器映像回復不會自動回復 PostgreSQL 或 JAR 目錄。若 JAR 上傳完成後的後續步驟失敗，可能留下未被 Endpoint 引用的 JAR；腳本會回報已建立的 JAR 識別值並以非零狀態結束，後續重跑只補齊缺少且不衝突的資料，不會刪除或停用既有 Endpoint、RESTful 服務、Mock 或 JAR。資料庫與 JAR 仍須依前節一起備份及還原。
 
