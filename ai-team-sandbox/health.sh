@@ -201,9 +201,12 @@ elif ! python3 - "${tmp}/get-order-b999.out" <<'PY'
 import sys,xml.etree.ElementTree as ET
 root=ET.parse(sys.argv[1]).getroot()
 values={node.tag.rsplit("}",1)[-1]:node.text for node in root.iter()}
-faultcode=values.get("faultcode","")
+faultcode=(values.get("faultcode") or "").strip()
+# Compare the QName local part exactly, so "SOAP-ENV:Server" or "Server"
+# pass while "NotServer" or "SOAP-ENV:NotServer" fail.
+faultcode_local=faultcode.rsplit(":",1)[-1]
 expected="No active mock response: publishUri=order, method=getOrder, condition=B999"
-if not faultcode.endswith("Server") or expected not in values.get("faultstring",""):
+if faultcode_local!="Server" or expected not in values.get("faultstring",""):
     raise SystemExit(f"ORDER_FAULT_MISMATCH: {values}")
 PY
 then failures+=("order_fault=invalid"); fi

@@ -247,17 +247,51 @@ trap 'exit 130' INT
 # A failed candidate and the abandoned project-local PostgreSQL container can
 # Leave containers, volumes, PostgreSQL roles and tables untouched during compilation.
 base_url="http://127.0.0.1:${service_port}/dynamic-api"
+# Management API helper.  Every failure exits non-zero with a marker naming the
+# operation: ORDER_* operations use the ORDER_API_ prefix, the others MANAGER_API_.
+#   <prefix>_TRANSPORT_ERROR op=<label> curl_exit=<n>   curl failed (no HTTP reply)
+#   <label>_HTTP_ERROR: status=<n>                       HTTP status is not 200
+#   <prefix>_PARSE_ERROR op=<label>                      body is not a JSON object
+#   <label>_API_ERROR: code=<n>                          wrapper code is not 200
+# The `|| curl_exit=$?` keeps `set -e` from ending the script inside the command
+# substitution before the transport marker is printed.
 api() {
-  local label="$1" output="$2" status
+  local label="$1" output="$2" status curl_exit=0 prefix=MANAGER_API body=""
   shift 2
-  status="$(curl --silent --show-error --output "${output}" --write-out '%{http_code}' "$@")"
-  [[ "${status}" == 200 ]] || { echo "${label}_HTTP_ERROR: status=${status} body=$(<"${output}")" >&2; exit 20; }
-  python3 - "${output}" "${label}" <<'PY'
+  [[ "${label}" == ORDER_* ]] && prefix=ORDER_API
+  rm -f "${output}"
+  status="$(curl --silent --show-error --output "${output}" --write-out '%{http_code}' "$@")" || curl_exit=$?
+  if (( curl_exit != 0 )); then
+    echo "${prefix}_TRANSPORT_ERROR op=${label} curl_exit=${curl_exit} status=${status:-none}" >&2
+    exit 22
+  fi
+  if [[ "${status}" != 200 ]]; then
+    [[ -f "${output}" ]] && body="$(head -c 2000 "${output}")"
+    echo "${label}_HTTP_ERROR: status=${status} body=${body}" >&2
+    exit 20
+  fi
+  local parse_exit=0
+  python3 - "${output}" "${label}" "${prefix}" <<'PY' || parse_exit=$?
 import json,sys
-d=json.load(open(sys.argv[1],encoding="utf-8"))
+path,label,prefix=sys.argv[1:4]
+try:
+    with open(path,encoding="utf-8") as stream:
+        d=json.load(stream)
+except (OSError,ValueError) as error:
+    print(f"{prefix}_PARSE_ERROR op={label} error={type(error).__name__}: {error}",file=sys.stderr)
+    raise SystemExit(23)
+if not isinstance(d,dict):
+    print(f"{prefix}_PARSE_ERROR op={label} error=body is not a JSON object",file=sys.stderr)
+    raise SystemExit(23)
 if d.get("code") != 200:
-    raise SystemExit(f"{sys.argv[2]}_API_ERROR: code={d.get('code')} message={d.get('message')}")
+    print(f"{label}_API_ERROR: code={d.get('code')} message={d.get('message')}",file=sys.stderr)
+    raise SystemExit(19)
 PY
+  if (( parse_exit != 0 )); then
+    # A crash of the checker itself (any other code) is still reported per step.
+    (( parse_exit == 19 || parse_exit == 23 )) || echo "${prefix}_PARSE_ERROR op=${label} checker_exit=${parse_exit}" >&2
+    exit "${parse_exit}"
+  fi
 }
 
 # Gradle writes fresh ZIP entry timestamps on every `jar` run, so the SHA-256 of
@@ -468,8 +502,71 @@ print(sum(row.get("publishUri")=="order" for row in rows))
 PY
 )"
 if [[ "${order_endpoint_count}" == 0 ]]; then
-  api ORDER_JAR_UPLOAD "${tmp}/order-upload.json" --request POST --form "file=@${order_jar}" "${base_url}/common/uploadJarFile"
-  read -r order_jar_id order_jar_name < <(python3 - "${tmp}/order-upload.json" <<'PY'
+  # Resume safely when an earlier run uploaded the JAR but stopped before the
+  # Endpoint was created.  The management API cannot list uploaded JARs, so
+  # copy jar.file.dir (/data/jars) out of the container, digest every stored
+  # JAR with the same content algorithm, and look the matching file names up
+  # in JAR_FILE with a read-only query.  A match is reusable only when its row
+  # is unused (STATUS='I') and no Endpoint or controller references it.
+  #   0 reusable -> upload once; 1 -> reuse it; more than 1 -> ORDER_JAR_AMBIGUOUS.
+  # Nothing is deleted, disabled or overwritten on any path.
+  mkdir -p "${tmp}/stored-jars"
+  if ! docker cp "${container_id}:/data/jars/." "${tmp}/stored-jars/"; then
+    echo "ORDER_JAR_STORE_UNREADABLE: cannot copy /data/jars from ${container_id}" >&2
+    exit 37
+  fi
+  mapfile -t stored_order_jars < <(python3 - "${tmp}/stored-jars" "${order_jar_digest}" <<'PY'
+import hashlib,os,re,sys,zipfile
+directory,expected=sys.argv[1],sys.argv[2]
+def digest(path):
+    total=hashlib.sha256()
+    with zipfile.ZipFile(path) as archive:
+        names=[info.filename for info in archive.infolist() if not info.is_dir()]
+        if not names or len(names)!=len(set(names)):
+            return None
+        for name in sorted(names):
+            entry=hashlib.sha256()
+            with archive.open(name) as stream:
+                for chunk in iter(lambda: stream.read(1<<20), b""):
+                    entry.update(chunk)
+            total.update(name.encode("utf-8")+b"\0"+entry.hexdigest().encode("ascii")+b"\n")
+    return total.hexdigest()
+for name in sorted(os.listdir(directory)):
+    if not re.fullmatch(r"[0-9A-Fa-f-]{36}\.jar",name):
+        continue
+    try:
+        if digest(os.path.join(directory,name))==expected:
+            print(name)
+    except (OSError,zipfile.BadZipFile,ValueError):
+        continue  # an unreadable foreign JAR cannot be the order JAR
+PY
+  )
+  order_jar_id=""
+  order_jar_name=""
+  if (( ${#stored_order_jars[@]} > 0 )); then
+    name_list="$(printf "'%s'," "${stored_order_jars[@]}")"
+    name_list="${name_list%,}"
+    jar_lookup_sql="SELECT j.name, j.id, j.status, (SELECT count(*) FROM endpoint e WHERE e.jar_file_id=j.id)+(SELECT count(*) FROM controller c WHERE c.jar_file_id=j.id) FROM jar_file j WHERE j.name IN (${name_list}) ORDER BY j.name"
+    if ! jar_rows="$(printf '%s\n' "${POSTGRES_PASSWORD}" | docker exec -i "${postgres_provider_id}" sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$1" -d "$2" -Atq -c "$3"' sh "${POSTGRES_USER}" "${POSTGRES_DB}" "${jar_lookup_sql}")"; then
+      echo "ORDER_JAR_LOOKUP_FAILED: read-only JAR_FILE query failed" >&2
+      exit 38
+    fi
+    mapfile -t reusable_order_jars < <(printf '%s\n' "${jar_rows}" | awk -F'|' 'NF==4 && $3=="I" && $4=="0" {print $2" "$1}')
+    echo "ORDER_JAR_STORED_CANDIDATES: content_match=${#stored_order_jars[@]} reusable=${#reusable_order_jars[@]}"
+    if (( ${#reusable_order_jars[@]} > 1 )); then
+      echo "ORDER_JAR_AMBIGUOUS: ${#reusable_order_jars[@]} unused stored JARs match content_sha256=${order_jar_digest}: ${reusable_order_jars[*]}" >&2
+      exit 39
+    fi
+    if (( ${#reusable_order_jars[@]} == 1 )); then
+      read -r order_jar_id order_jar_name <<< "${reusable_order_jars[0]}"
+      [[ -n "${order_jar_id}" && "${order_jar_name}" =~ ^[0-9A-Fa-f-]{36}\.jar$ ]] \
+        || { echo "ORDER_JAR_STATE_MISMATCH: unexpected JAR_FILE row ${reusable_order_jars[0]}" >&2; exit 39; }
+      echo "ORDER_JAR_REUSED: jarFileId=${order_jar_id} jarFileName=${order_jar_name} content_sha256=${order_jar_digest}"
+    fi
+  fi
+  if [[ -z "${order_jar_id}" ]]; then
+    api ORDER_JAR_UPLOAD "${tmp}/order-upload.json" --request POST --form "file=@${order_jar}" "${base_url}/common/uploadJarFile"
+    read -r order_jar_id order_jar_name < <(python3 - "${tmp}/order-upload.json" <<'PY'
 import json,sys
 data=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or {}
 jar_id,jar_name=data.get("jarFileId"),data.get("jarFileName")
@@ -477,8 +574,9 @@ if not jar_id or not jar_name:
     raise SystemExit("ORDER_JAR_UPLOAD_RESPONSE_INVALID")
 print(jar_id,jar_name)
 PY
-  )
-  echo "ORDER_JAR_UPLOADED: jarFileId=${order_jar_id} jarFileName=${order_jar_name}"
+    )
+    echo "ORDER_JAR_UPLOADED: jarFileId=${order_jar_id} jarFileName=${order_jar_name}"
+  fi
   python3 - "${tmp}/order-endpoint-create.json" "${order_jar_id}" <<'PY'
 import json,sys
 json.dump({"publishUri":"order","beanName":"orderWebServiceImpl",

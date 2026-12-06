@@ -196,7 +196,7 @@ public class CompanyController extends RestfulBase {
 
 沙箱瀏覽器驗收與資料隔離方式，見 [部署設計](docs-site/docs/sdd/deployment.md) 的「沙箱瀏覽器驗收 Runner」。
 
-沙箱部署會準備已啟用的 `order` SOAP Endpoint 範例；WSDL 位於 `{沙箱入口}/dynamic-api/webservice/order?wsdl`，`getOrder` 與 `getOrderStatus` 可用條件 `A001` 命中預設 Mock。實際資料、呼叫驗證與非交易式回復限制見上述部署設計。
+沙箱部署會準備已啟用的 `order` SOAP Endpoint 範例；WSDL 位於 `{沙箱入口}/dynamic-api/webservice/order?wsdl`，`getOrder` 與 `getOrderStatus` 可用條件 `A001` 命中預設 Mock。部署中斷後直接重跑即可接續（已上傳但尚未建立 Endpoint 的 JAR 會沿用，不再上傳）；實際資料、呼叫驗證、錯誤標記與非交易式回復限制見上述部署設計。
 
 - `qa/`：管理者釘選的沙箱驗收 Runner、建置指紋工具；Runner 會在 stdout 附上 main／fixtures／zero 原始 JSON、SHA-256、HEAD 與部署指紋。`qa/evidence/` 保存過期回應反例與還原證據。
 - `ai-team-sandbox/`：保留既有 PostgreSQL、named volumes、bind mounts 與容器網路的部署／健康檢查腳本；候選容器替換前會核對回復定義，透過受限 exec 執行。

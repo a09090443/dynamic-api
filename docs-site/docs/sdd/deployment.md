@@ -138,9 +138,27 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 | WSDL | `{沙箱入口}/dynamic-api/webservice/order?wsdl` |
 | Mock | `getOrder`／`A001`、`getOrderStatus`／`A001`（管理 API 的 `serviceType` 為 `ENDPOINT`） |
 
-新建 Endpoint 與 Mock 後，腳本會明確啟用並重新查詢，只有唯一一筆且欄位、內容與狀態完全相符才算完成。已存在的 `order` 資料只有在欄位與 JAR 內容摘要完全相符時才會重用；重複、內容衝突或 JAR 內容不同時會中止，不覆寫既有資料。Gradle 每次打包都會寫入新的 ZIP 時間戳記，整個 JAR 檔的 SHA-256 每次都不同，所以不能拿來比對。JAR 內容摘要的算法是：列出所有檔案 entry（目錄 entry 沒有內容，不列入；`META-INF/MANIFEST.MF` 不含建置時間，照常列入），依 entry 名稱排序，各自計算解壓後內容的 SHA-256，再把每筆「名稱、NUL、該 entry 的 SHA-256、換行」依序合併計算一個總 SHA-256。本機剛建好的 JAR 與容器內 `/data/jars/{jarFileName}`（以 `docker cp` 取出）用同一算法比對；容器內缺檔、無法讀取或摘要不同時，以 `ORDER_ENDPOINT_CONFLICT` 及結束碼 34 中止。部署輸出的 `ORDER_JAR_READY` 會顯示 `content_sha256`。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault。
+新建 Endpoint 與 Mock 後，腳本會明確啟用並重新查詢，只有唯一一筆且欄位、內容與狀態完全相符才算完成。已存在的 `order` 資料只有在欄位與 JAR 內容摘要完全相符時才會重用；重複、內容衝突或 JAR 內容不同時會中止，不覆寫既有資料。Gradle 每次打包都會寫入新的 ZIP 時間戳記，整個 JAR 檔的 SHA-256 每次都不同，所以不能拿來比對。JAR 內容摘要的算法是：列出所有檔案 entry（目錄 entry 沒有內容，不列入；`META-INF/MANIFEST.MF` 不含建置時間，照常列入），依 entry 名稱排序，各自計算解壓後內容的 SHA-256，再把每筆「名稱、NUL、該 entry 的 SHA-256、換行」依序合併計算一個總 SHA-256。本機剛建好的 JAR 與容器內 `/data/jars/{jarFileName}`（以 `docker cp` 取出）用同一算法比對；容器內缺檔、無法讀取或摘要不同時，以 `ORDER_ENDPOINT_CONFLICT` 及結束碼 34 中止。部署輸出的 `ORDER_JAR_READY` 會顯示 `content_sha256`。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault（faultcode 的 QName local part 必須完全等於 `Server`，`NotServer` 不算通過）。
 
-這項保護不是資料庫交易：容器映像回復不會自動回復 PostgreSQL 或 JAR 目錄。若 JAR 上傳完成後的後續步驟失敗，可能留下未被 Endpoint 引用的 JAR；腳本會回報已建立的 JAR 識別值並以非零狀態結束，後續重跑只補齊缺少且不衝突的資料，不會刪除或停用既有 Endpoint、RESTful 服務、Mock 或 JAR。資料庫與 JAR 仍須依前節一起備份及還原。
+這項保護不是資料庫交易：容器映像回復不會自動回復 PostgreSQL 或 JAR 目錄。若 JAR 上傳完成後、Endpoint 建立前中斷，會留下一份未被引用的 JAR。重跑時只要 `order` Endpoint 還不存在，腳本會先接續這份 JAR，不再上傳：
+
+1. 以 `docker cp` 取出容器內整個 `/data/jars`，用同一算法計算每個 `{UUID}.jar` 的內容摘要，找出與本次建置相同的檔案（無法讀取的其他 JAR 會略過）。
+2. 以唯讀查詢在 PostgreSQL 的 `JAR_FILE` 找出這些檔名的資料列；只有 `STATUS='I'`（未使用）且沒有任何 Endpoint 或 RESTful 服務引用的才算可接續。部署輸出 `ORDER_JAR_STORED_CANDIDATES: content_match=<內容相符數> reusable=<可接續數>`。
+3. 可接續恰好一份時輸出 `ORDER_JAR_REUSED: jarFileId=… jarFileName=…`，直接用它建立 Endpoint；沒有時才上傳並輸出 `ORDER_JAR_UPLOADED`；超過一份時以 `ORDER_JAR_AMBIGUOUS` 及結束碼 39 中止，需由人工確認要保留哪一份。
+4. 建立 Endpoint 後仍會依前段取出 `/data/jars/{jarFileName}` 重新比對摘要，對不上時以 `ORDER_ENDPOINT_CONFLICT` 中止。
+
+無法取出 `/data/jars` 時輸出 `ORDER_JAR_STORE_UNREADABLE`（結束碼 37），唯讀查詢失敗時輸出 `ORDER_JAR_LOOKUP_FAILED`（結束碼 38）。所有路徑都不會刪除、停用或覆寫既有 Endpoint、RESTful 服務、Mock 或 JAR。資料庫與 JAR 仍須依前節一起備份及還原。
+
+管理 API 每一步都會檢查 HTTP 狀態與回應的 `code`，任一層失敗都以非零結束碼中止，並在標記中寫出步驟名稱（`ORDER_*` 步驟用 `ORDER_API_` 前綴，其他步驟用 `MANAGER_API_`）：
+
+| 標記 | 結束碼 | 情況 |
+|---|---|---|
+| `ORDER_API_TRANSPORT_ERROR op=<步驟> curl_exit=<n>` | 22 | curl 傳輸失敗，沒有收到 HTTP 回應 |
+| `<步驟>_HTTP_ERROR: status=<n>` | 20 | HTTP 狀態不是 200 |
+| `ORDER_API_PARSE_ERROR op=<步驟>` | 23 | 回應本文不是 JSON 物件 |
+| `<步驟>_API_ERROR: code=<n>` | 19 | 包裝的 `code` 不是 200 |
+
+步驟名稱例如 `ORDER_JAR_UPLOAD`（上傳）、`ORDER_ENDPOINT_CREATE`（建立）、`ORDER_ENDPOINT_ENABLE`（啟用）、`ORDER_MOCK_getOrder_CREATE`、`ORDER_MOCK_ENABLE`。中斷後直接重跑部署即可接續，腳本只補齊缺少且不衝突的資料。
 
 新增的部署指紋由 `qa/source-fingerprint.py` 計算建置輸入，放在實際服務的 `/dynamic-api/_ai-team/source.json`。Runner 必須先核對這份指紋與本次提交來源一致；不能僅相信版本文字或模型報告。
 
