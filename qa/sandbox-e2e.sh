@@ -48,8 +48,8 @@ trap 'exit 130' INT
 
 # This administrator-pinned runner never intercepts an API or starts a Next.js preview server.
 [[ ${AI_TEAM_E2E_EXPECTED_HEAD:-} =~ ^[0-9a-f]{40,64}$ ]] || { echo 'E2E_EXPECTED_HEAD_INVALID'; exit 10; }
-echo 'c2db6bbc22855f6e30b52c855a803bcd06195b7f1abb8f24461465bed09bcf8a  qa/source-fingerprint.py' | sha256sum -c - >/dev/null
-echo 'b8c9593cd0672c97e04de3ceee133f4eed17ee420fe7bc37d229c7062fd1b20f  qa/sandbox-check.cjs' | sha256sum -c - >/dev/null
+echo '69dc07b084baebbffeb55f07ed74c4c874a3ee911cfd3c1a8f1e11b36cbb5a18  qa/source-fingerprint.py' | sha256sum -c - >/dev/null
+echo '610f01ab28ee083276c6c6c48e9509a154705e1671311de3aa72e7ef6509bb71  qa/sandbox-check.cjs' | sha256sum -c - >/dev/null
 state="${AI_TEAM_SANDBOX_HOME:?}/dynamic-api"
 run="${AI_TEAM_OPERATION_ID:?}"
 [[ $run =~ ^[0-9a-f]{32}$ ]] || exit 11

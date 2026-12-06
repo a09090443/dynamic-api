@@ -128,9 +128,23 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 
 `ai-team-sandbox/start.sh` 沿用已保存的 PostgreSQL 設定與容器契約。候選容器替換前，腳本會從現行容器的 inspect 結果重建回復定義，完整保留 named volumes、bind mounts（含唯讀屬性）、所有連接網路與原 command。腳本會先比對回復定義與 inspect 結果；不一致時以 `ROLLBACK_DEFINITION_INCOMPLETE` 在替換前中止，一致時才輸出 `ROLLBACK_DEFINITION_VERIFIED mounts=<數量> networks=<網路清單>`。這項替換前檢查不等於已實際演練「替換後失敗→回復」。
 
+每次部署也會從 `endpoints/order-endpoint` 建置 `order-endpoint-1.0-plain.jar`，檢查實作類別位於 JAR 根目錄且沒有 `BOOT-INF/` 或 `com/dynamicapi/`，再以管理 API 冪等準備沙箱的 SOAP 範例：
+
+| 項目 | 值 |
+|---|---|
+| Publish URI | `order` |
+| Bean 名稱 | `orderWebServiceImpl` |
+| 實作類別 | `com.sample.order.webservice.impl.OrderWebServiceImpl` |
+| WSDL | `{沙箱入口}/dynamic-api/webservice/order?wsdl` |
+| Mock | `getOrder`／`A001`、`getOrderStatus`／`A001`（管理 API 的 `serviceType` 為 `ENDPOINT`） |
+
+新建 Endpoint 與 Mock 後，腳本會明確啟用並重新查詢，只有唯一一筆且欄位、內容與狀態完全相符才算完成。已存在的 `order` 資料只有在欄位與 JAR SHA-256 完全相符時才會重用；重複、內容衝突或 JAR 不同時會中止，不覆寫既有資料。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault。
+
+這項保護不是資料庫交易：容器映像回復不會自動回復 PostgreSQL 或 JAR 目錄。若 JAR 上傳完成後的後續步驟失敗，可能留下未被 Endpoint 引用的 JAR；腳本會回報已建立的 JAR 識別值並以非零狀態結束，後續重跑只補齊缺少且不衝突的資料，不會刪除或停用既有 Endpoint、RESTful 服務、Mock 或 JAR。資料庫與 JAR 仍須依前節一起備份及還原。
+
 新增的部署指紋由 `qa/source-fingerprint.py` 計算建置輸入，放在實際服務的 `/dynamic-api/_ai-team/source.json`。Runner 必須先核對這份指紋與本次提交來源一致；不能僅相信版本文字或模型報告。
 
-Runner 直接以 Chromium 開啟已部署的管理介面，以真實清單 API 比對側欄筆數、頁面統計與各列識別，並做並行 API 查詢與反覆切頁。沒有 page.route、API Mock 或 Next.js 本機預覽。
+Runner 直接以 Chromium 開啟已部署的管理介面，以真實清單 API 比對側欄筆數、頁面統計與各列識別，並做並行 API 查詢與反覆切頁。main 模式也會確認 `order` 列已啟用、Mock 筆數為 2，並以真實 WSDL 與 SOAP 請求驗證兩個 A001 成功回應及 B999 Fault。沒有 page.route、API Mock 或 Next.js 本機預覽。
 
 固定 3 筆 SOAP、4 筆 RESTful 及 RESTful 0 筆的邊界資料，使用沙箱內同一個 immutable 應用映像及獨立的暫存 PostgreSQL 容器驗證；不清空或改寫既有服務資料。零筆情境除了檢查側欄數字與無資料列，也要確認 RESTful 頁面標題及空清單訊息已顯示。暫存容器／網路由本次作業命名，結束時清除；既有截圖、各情境 JSON 與失敗紀錄仍留在目標的專案 e2e-runs 目錄。main、fixtures、zero 三份原始 JSON 也會在固定執行器 stdout 中逐份輸出，每份附上 SHA-256、預期 HEAD 與已核對的部署建置指紋，並遮蔽 URL 中可能出現的使用者資訊。這些隔離資料情境與主服務的唯讀驗證分開記錄。
 

@@ -111,15 +111,116 @@ else
   failures+=("openapi_status=${openapi_status}")
 fi
 
-if (( ${#failures[@]} > 0 )); then
-  echo "HEALTH_FAILURES: ${failures[*]} company_route=${company_status} example_route=${example_status} inventory_route=${inventory_status} b2c_route=${b2c_status} openapi=${openapi_status}" >&2
-  exit 16
+api order_endpoints "${tmp}/order-endpoints.json" "${base}/ws/getEndpoints"
+if ! python3 - "${tmp}/order-endpoints.json" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+xs=[row for row in rows if row.get("publishUri")=="order"]
+expected={"beanName":"orderWebServiceImpl","classPath":"com.sample.order.webservice.impl.OrderWebServiceImpl","ignoreCdata":False,"isActive":True}
+if len(xs)!=1 or any(xs[0].get(key)!=value for key,value in expected.items()) or not xs[0].get("jarFileId"):
+    raise SystemExit(f"ORDER_ENDPOINT_STATE_MISMATCH: {xs}")
+PY
+then
+  failures+=("order_endpoint=invalid")
 fi
 
-echo "HEALTHY: project=dynamic-api-sandbox port=${port} homepage=${homepage} container_health=${health} database=postgresql postgres_health=${postgres_health} postgres_image=${postgres_image} postgres_version_num=${postgres_version} flyway_migrations=1 schema_tables=4 controllers_in_postgres=4 company_mock_in_postgres=1 sqlite_volumes_preserved=${#expected_sqlite_volumes[@]} abandoned_postgres_volume_preserved=true controllers=company,example,inventory,b2c active=true unique=true openapi=${openapi_status} company_route=${company_status} example_route=${example_status} inventory_route=${inventory_status} b2c_route=${b2c_status}"
+order_get_response='<GetOrderResponse xmlns="http://order.sample.com/"><orderId>A001</orderId><customerName>王小明</customerName><status>SHIPPED</status><totalAmount>1280.00</totalAmount><orderDate>2026-11-01</orderDate></GetOrderResponse>'
+order_status_response='<GetOrderStatusResponse xmlns="http://order.sample.com/"><orderId>A001</orderId><status>SHIPPED</status><updatedAt>2026-11-02T10:30:00</updatedAt></GetOrderStatusResponse>'
+api order_mocks "${tmp}/order-mocks.json" --request POST --header 'Content-Type: application/json' \
+  --data '{"publishUri":"order","serviceType":"ENDPOINT"}' "${base}/common/getResponseList"
+if ! python3 - "${tmp}/order-mocks.json" "${order_get_response}" "${order_status_response}" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+expected={("getOrder","A001"):sys.argv[2],("getOrderStatus","A001"):sys.argv[3]}
+for key,response in expected.items():
+    xs=[row for row in rows if (row.get("method"),row.get("condition"))==key]
+    if len(xs)!=1 or xs[0].get("responseContent")!=response or xs[0].get("isActive") is not True:
+        raise SystemExit(f"ORDER_MOCK_STATE_MISMATCH: key={key} rows={xs}")
+PY
+then
+  failures+=("order_mocks=invalid")
+fi
+
+order_wsdl_status="$(curl --silent --show-error --output "${tmp}/order.wsdl" --write-out '%{http_code}' "${base}/webservice/order?wsdl")"
+if [[ "${order_wsdl_status}" == 200 ]]; then
+  if ! python3 - "${tmp}/order.wsdl" <<'PY'
+import sys,xml.etree.ElementTree as ET
+root=ET.parse(sys.argv[1]).getroot()
+if root.get("targetNamespace")!="http://order.sample.com/":
+    raise SystemExit("ORDER_WSDL_NAMESPACE_MISMATCH")
+operations={node.get("name") for node in root.iter() if node.tag.rsplit("}",1)[-1]=="operation"}
+missing={"getOrder","getOrderStatus"}-operations
+if missing: raise SystemExit(f"ORDER_WSDL_OPERATIONS_MISSING: {sorted(missing)}")
+PY
+  then
+    failures+=("order_wsdl=invalid")
+  fi
+else
+  failures+=("order_wsdl_status=${order_wsdl_status}")
+fi
+
+cat > "${tmp}/get-order-a001.xml" <<'XML'
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ord="http://order.sample.com/"><soapenv:Header/><soapenv:Body><ord:GetOrderRequest><ord:orderId>A001</ord:orderId></ord:GetOrderRequest></soapenv:Body></soapenv:Envelope>
+XML
+cat > "${tmp}/get-order-status-a001.xml" <<'XML'
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ord="http://order.sample.com/"><soapenv:Header/><soapenv:Body><ord:GetOrderStatusRequest><ord:orderId>A001</ord:orderId></ord:GetOrderStatusRequest></soapenv:Body></soapenv:Envelope>
+XML
+cat > "${tmp}/get-order-b999.xml" <<'XML'
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ord="http://order.sample.com/"><soapenv:Header/><soapenv:Body><ord:GetOrderRequest><ord:orderId>B999</ord:orderId></ord:GetOrderRequest></soapenv:Body></soapenv:Envelope>
+XML
+soap_call() {
+  local label="$1" request="$2" expected_status="$3" output="$4" status
+  status="$(curl --silent --show-error --output "${output}" --write-out '%{http_code}' --request POST \
+    --header 'Content-Type: text/xml; charset=utf-8' --data-binary "@${request}" "${base}/webservice/order")"
+  printf -v "${label}" '%s' "${status}"
+  [[ "${status}" == "${expected_status}" ]]
+}
+if ! soap_call order_get_status "${tmp}/get-order-a001.xml" 200 "${tmp}/get-order-a001.out"; then
+  failures+=("order_get_status=${order_get_status}")
+elif ! python3 - "${tmp}/get-order-a001.out" <<'PY'
+import sys,xml.etree.ElementTree as ET
+root=ET.parse(sys.argv[1]).getroot()
+values={node.tag.rsplit("}",1)[-1]:node.text for node in root.iter()}
+expected={"orderId":"A001","status":"SHIPPED","totalAmount":"1280.00"}
+if any(values.get(k)!=v for k,v in expected.items()): raise SystemExit(f"ORDER_GET_RESPONSE_MISMATCH: {values}")
+PY
+then failures+=("order_get=invalid"); fi
+if ! soap_call order_status_status "${tmp}/get-order-status-a001.xml" 200 "${tmp}/get-order-status-a001.out"; then
+  failures+=("order_status_status=${order_status_status}")
+elif ! python3 - "${tmp}/get-order-status-a001.out" <<'PY'
+import sys,xml.etree.ElementTree as ET
+root=ET.parse(sys.argv[1]).getroot()
+values={node.tag.rsplit("}",1)[-1]:node.text for node in root.iter()}
+expected={"status":"SHIPPED","updatedAt":"2026-11-02T10:30:00"}
+if any(values.get(k)!=v for k,v in expected.items()): raise SystemExit(f"ORDER_STATUS_RESPONSE_MISMATCH: {values}")
+PY
+then failures+=("order_status=invalid"); fi
+if ! soap_call order_fault_status "${tmp}/get-order-b999.xml" 500 "${tmp}/get-order-b999.out"; then
+  failures+=("order_fault_status=${order_fault_status}")
+elif ! python3 - "${tmp}/get-order-b999.out" <<'PY'
+import sys,xml.etree.ElementTree as ET
+root=ET.parse(sys.argv[1]).getroot()
+values={node.tag.rsplit("}",1)[-1]:node.text for node in root.iter()}
+faultcode=values.get("faultcode","")
+expected="No active mock response: publishUri=order, method=getOrder, condition=B999"
+if not faultcode.endswith("Server") or expected not in values.get("faultstring",""):
+    raise SystemExit(f"ORDER_FAULT_MISMATCH: {values}")
+PY
+then failures+=("order_fault=invalid"); fi
 
 for suffix in /wsdl /wsdl/; do
   code="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "${base}${suffix}")"
-  [[ "${code}" == 200 ]] || { echo "WSDL_ROUTE_FAILED: ${suffix} HTTP ${code}" >&2; exit 21; }
-  printf 'WSDL_ROUTE_PASS %s HTTP %s\n' "${suffix}" "${code}"
+  if [[ "${code}" != 200 ]]; then
+    failures+=("wsdl_route_${suffix}=${code}")
+    printf 'WSDL_ROUTE_FAIL %s HTTP %s\n' "${suffix}" "${code}"
+  else
+    printf 'WSDL_ROUTE_PASS %s HTTP %s\n' "${suffix}" "${code}"
+  fi
 done
+
+if (( ${#failures[@]} > 0 )); then
+  echo "HEALTH_FAILURES: ${failures[*]} company_route=${company_status} example_route=${example_status} inventory_route=${inventory_status} b2c_route=${b2c_status} openapi=${openapi_status} order_wsdl=${order_wsdl_status} order_get=${order_get_status:-not-run} order_status=${order_status_status:-not-run} order_fault=${order_fault_status:-not-run}" >&2
+  exit 16
+fi
+
+echo "HEALTHY: project=dynamic-api-sandbox port=${port} homepage=${homepage} container_health=${health} database=postgresql postgres_health=${postgres_health} postgres_image=${postgres_image} postgres_version_num=${postgres_version} flyway_migrations=1 schema_tables=4 controllers_in_postgres=4 company_mock_in_postgres=1 sqlite_volumes_preserved=${#expected_sqlite_volumes[@]} abandoned_postgres_volume_preserved=true controllers=company,example,inventory,b2c active=true unique=true openapi=${openapi_status} company_route=${company_status} example_route=${example_status} inventory_route=${inventory_status} b2c_route=${b2c_status} order_endpoint=active order_mocks=getOrder/A001,getOrderStatus/A001 order_wsdl=${order_wsdl_status} order_get=${order_get_status} order_status=${order_status_status} order_fault=${order_fault_status}"

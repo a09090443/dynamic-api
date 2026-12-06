@@ -15,6 +15,8 @@ postgres_provider_project="ai-team-bestpartner"
 postgres_provider_service="postgres"
 gradle_version="8.7"
 gradle_home="${state_dir}/tools/gradle-${gradle_version}"
+order_project="endpoints/order-endpoint"
+order_jar="${order_project}/build/libs/order-endpoint-1.0-plain.jar"
 
 mkdir -p "${state_dir}"
 test -s "${credential_file}"
@@ -281,6 +283,25 @@ if [[ ! -x "${gradle_home}/bin/gradle" ]]; then
   unzip -q "${tmp}/gradle.zip" -d "${state_dir}/tools"
 fi
 
+echo "ORDER_JAR_BUILD_START"
+if ! "${gradle_home}/bin/gradle" --no-daemon -p "${order_project}" clean jar; then
+  echo "ORDER_JAR_BUILD_FAILED" >&2
+  exit 28
+fi
+[[ -s "${order_jar}" ]] || { echo "ORDER_JAR_MISSING: ${order_jar}" >&2; exit 29; }
+if ! jar tf "${order_jar}" > "${tmp}/order-jar-entries.txt"; then
+  echo "ORDER_JAR_LIST_FAILED" >&2
+  exit 30
+fi
+grep -Fxq 'com/sample/order/webservice/impl/OrderWebServiceImpl.class' "${tmp}/order-jar-entries.txt" \
+  || { echo "ORDER_JAR_CLASS_MISSING" >&2; exit 31; }
+if grep -Eq '^(BOOT-INF/|com/dynamicapi/)' "${tmp}/order-jar-entries.txt"; then
+  echo "ORDER_JAR_INVALID_CONTENT" >&2
+  exit 32
+fi
+order_jar_sha256="$(sha256sum "${order_jar}" | awk '{print $1}')"
+echo "ORDER_JAR_READY: sha256=${order_jar_sha256}"
+
 # Build the static management UI with the target's Linux Node.js, because the
 # repository Gradle task references the bundled Windows npm.cmd.  The copy is
 # only a build artifact in this delivered source tree.
@@ -406,6 +427,148 @@ if before != after:
     raise SystemExit("CONTROLLER_STATE_CHANGED")
 print(f"CONTROLLERS_PRESERVED count={len(after)}")
 CHECK
+
+# Add the SOAP example only after the candidate is ready and all existing
+# RESTful registrations have been proved unchanged.  Existing records are
+# reused only when every immutable field and the uploaded JAR digest match.
+api ORDER_ENDPOINTS "${tmp}/order-endpoints.json" "${base_url}/ws/getEndpoints"
+order_endpoint_count="$(python3 - "${tmp}/order-endpoints.json" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+print(sum(row.get("publishUri")=="order" for row in rows))
+PY
+)"
+if [[ "${order_endpoint_count}" == 0 ]]; then
+  api ORDER_JAR_UPLOAD "${tmp}/order-upload.json" --request POST --form "file=@${order_jar}" "${base_url}/common/uploadJarFile"
+  read -r order_jar_id order_jar_name < <(python3 - "${tmp}/order-upload.json" <<'PY'
+import json,sys
+data=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or {}
+jar_id,jar_name=data.get("jarFileId"),data.get("jarFileName")
+if not jar_id or not jar_name:
+    raise SystemExit("ORDER_JAR_UPLOAD_RESPONSE_INVALID")
+print(jar_id,jar_name)
+PY
+  )
+  echo "ORDER_JAR_UPLOADED: jarFileId=${order_jar_id} jarFileName=${order_jar_name}"
+  python3 - "${tmp}/order-endpoint-create.json" "${order_jar_id}" <<'PY'
+import json,sys
+json.dump({"publishUri":"order","beanName":"orderWebServiceImpl",
+           "classPath":"com.sample.order.webservice.impl.OrderWebServiceImpl",
+           "jarFileId":sys.argv[2],"ignoreCdata":False},open(sys.argv[1],"w",encoding="utf-8"),separators=(",",":"))
+PY
+  api ORDER_ENDPOINT_CREATE "${tmp}/order-endpoint-created.json" --request POST --header 'Content-Type: application/json' \
+    --data-binary "@${tmp}/order-endpoint-create.json" "${base_url}/ws/saveWebService"
+  echo "ORDER_ENDPOINT_CREATED"
+elif [[ "${order_endpoint_count}" != 1 ]]; then
+  echo "ORDER_ENDPOINT_CONFLICT: count=${order_endpoint_count}" >&2
+  exit 33
+fi
+
+api ORDER_ENDPOINT_STATE "${tmp}/order-endpoint-state.json" "${base_url}/ws/getEndpoints"
+read -r order_endpoint_active order_jar_id order_jar_name < <(python3 - "${tmp}/order-endpoint-state.json" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+xs=[row for row in rows if row.get("publishUri")=="order"]
+if len(xs)!=1:
+    raise SystemExit(f"ORDER_ENDPOINT_CONFLICT: count={len(xs)}")
+row=xs[0]
+expected={"beanName":"orderWebServiceImpl","classPath":"com.sample.order.webservice.impl.OrderWebServiceImpl","ignoreCdata":False}
+bad={key:(row.get(key),value) for key,value in expected.items() if row.get(key)!=value}
+if bad or not row.get("jarFileId") or not row.get("jarFileName"):
+    raise SystemExit(f"ORDER_ENDPOINT_CONFLICT: fields={bad} row={row}")
+print("true" if row.get("isActive") is True else "false",row["jarFileId"],row["jarFileName"])
+PY
+)
+container_order_sha256="$(docker exec "${container_id}" sha256sum "/data/jars/${order_jar_name}" 2>/dev/null | awk '{print $1}' || true)"
+[[ "${container_order_sha256}" == "${order_jar_sha256}" ]] \
+  || { echo "ORDER_ENDPOINT_CONFLICT: jar digest differs or /data/jars/${order_jar_name} is missing" >&2; exit 34; }
+if [[ "${order_endpoint_active}" != true ]]; then
+  api ORDER_ENDPOINT_ENABLE "${tmp}/order-endpoint-enable.json" "${base_url}/ws/switchWebService?publishUri=order&isActive=true"
+fi
+api ORDER_ENDPOINT_ENABLED "${tmp}/order-endpoint-enabled.json" "${base_url}/ws/getEndpoints"
+python3 - "${tmp}/order-endpoint-enabled.json" "${order_jar_id}" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+xs=[row for row in rows if row.get("publishUri")=="order"]
+if len(xs)!=1 or xs[0].get("jarFileId")!=sys.argv[2] or xs[0].get("isActive") is not True:
+    raise SystemExit(f"ORDER_ENDPOINT_ENABLE_FAILED: {xs}")
+PY
+echo "ORDER_ENDPOINT_READY: publishUri=order active=true"
+
+order_get_response='<GetOrderResponse xmlns="http://order.sample.com/"><orderId>A001</orderId><customerName>王小明</customerName><status>SHIPPED</status><totalAmount>1280.00</totalAmount><orderDate>2026-11-01</orderDate></GetOrderResponse>'
+order_status_response='<GetOrderStatusResponse xmlns="http://order.sample.com/"><orderId>A001</orderId><status>SHIPPED</status><updatedAt>2026-11-02T10:30:00</updatedAt></GetOrderStatusResponse>'
+api ORDER_MOCKS "${tmp}/order-mocks.json" --request POST --header 'Content-Type: application/json' \
+  --data '{"publishUri":"order","serviceType":"ENDPOINT"}' "${base_url}/common/getResponseList"
+python3 - "${tmp}/order-mocks.json" "${tmp}/order-mock-actions.json" "${order_get_response}" "${order_status_response}" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+expected={
+ ("getOrder","A001"):sys.argv[3],
+ ("getOrderStatus","A001"):sys.argv[4],
+}
+actions=[]
+for key,response in expected.items():
+    xs=[row for row in rows if (row.get("method"),row.get("condition"))==key]
+    if len(xs)>1 or (xs and xs[0].get("responseContent")!=response):
+        raise SystemExit(f"ORDER_MOCK_CONFLICT: key={key} rows={xs}")
+    if not xs:
+        actions.append({"action":"create","method":key[0],"condition":key[1],"responseContent":response})
+    elif xs[0].get("isActive") is not True:
+        actions.append({"action":"enable","id":xs[0].get("id"),"method":key[0]})
+json.dump(actions,open(sys.argv[2],"w",encoding="utf-8"),ensure_ascii=False,separators=(",",":"))
+PY
+while IFS=$'\t' read -r action value response; do
+  if [[ "${action}" == create ]]; then
+    python3 - "${tmp}/order-mock-create.json" "${value}" "${response}" <<'PY'
+import json,sys
+json.dump({"publishUri":"order","method":sys.argv[2],"condition":"A001","responseContent":sys.argv[3],
+           "serviceType":"ENDPOINT"},open(sys.argv[1],"w",encoding="utf-8"),ensure_ascii=False,separators=(",",":"))
+PY
+    api "ORDER_MOCK_${value}_CREATE" "${tmp}/order-mock-${value}-created.json" --request POST --header 'Content-Type: application/json' \
+      --data-binary "@${tmp}/order-mock-create.json" "${base_url}/common/saveMockResponse"
+  else
+    [[ -n "${value}" && "${value}" != None ]] || { echo "ORDER_MOCK_CONFLICT: missing id" >&2; exit 35; }
+    api ORDER_MOCK_ENABLE "${tmp}/order-mock-enable.json" "${base_url}/common/switchResponse?id=${value}&isActive=true"
+  fi
+done < <(python3 - "${tmp}/order-mock-actions.json" <<'PY'
+import json,sys
+for item in json.load(open(sys.argv[1],encoding="utf-8")):
+    if item["action"]=="create": print("create",item["method"],item["responseContent"],sep="\t")
+    else: print("enable",item.get("id") or "",item["method"],sep="\t")
+PY
+)
+
+# Newly created responses are disabled by contract, so query again and enable
+# them by the server-assigned IDs.  The final read is the source of truth.
+api ORDER_MOCKS_AFTER_CREATE "${tmp}/order-mocks-after-create.json" --request POST --header 'Content-Type: application/json' \
+  --data '{"publishUri":"order","serviceType":"ENDPOINT"}' "${base_url}/common/getResponseList"
+mapfile -t order_mock_ids < <(python3 - "${tmp}/order-mocks-after-create.json" "${order_get_response}" "${order_status_response}" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+expected={("getOrder","A001"):sys.argv[2],("getOrderStatus","A001"):sys.argv[3]}
+for key,response in expected.items():
+    xs=[row for row in rows if (row.get("method"),row.get("condition"))==key]
+    if len(xs)!=1 or xs[0].get("responseContent")!=response or not xs[0].get("id"):
+        raise SystemExit(f"ORDER_MOCK_CONFLICT: key={key} rows={xs}")
+    if xs[0].get("isActive") is not True: print(xs[0]["id"])
+PY
+)
+for mock_id in "${order_mock_ids[@]}"; do
+  api ORDER_MOCK_ENABLE "${tmp}/order-mock-enable-${mock_id}.json" "${base_url}/common/switchResponse?id=${mock_id}&isActive=true"
+done
+api ORDER_MOCKS_READY "${tmp}/order-mocks-ready.json" --request POST --header 'Content-Type: application/json' \
+  --data '{"publishUri":"order","serviceType":"ENDPOINT"}' "${base_url}/common/getResponseList"
+python3 - "${tmp}/order-mocks-ready.json" "${order_get_response}" "${order_status_response}" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+expected={("getOrder","A001"):sys.argv[2],("getOrderStatus","A001"):sys.argv[3]}
+for key,response in expected.items():
+    xs=[row for row in rows if (row.get("method"),row.get("condition"))==key]
+    if len(xs)!=1 or xs[0].get("responseContent")!=response or xs[0].get("isActive") is not True:
+        raise SystemExit(f"ORDER_MOCK_ENABLE_FAILED: key={key} rows={xs}")
+PY
+echo "ORDER_MOCKS_READY: getOrder/A001=true getOrderStatus/A001=true"
+
 for suffix in /wsdl /wsdl/; do
   status="$(curl --silent --show-error --output "${tmp}/wsdl.html" --write-out '%{http_code}' "${base_url}${suffix}")"
   [[ "${status}" == 200 ]] && grep -q '<html' "${tmp}/wsdl.html" || { echo "WSDL_ROUTE_FAILED: ${suffix} HTTP ${status}" >&2; exit 21; }
