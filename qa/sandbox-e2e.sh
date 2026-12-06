@@ -6,6 +6,7 @@ run=''
 output=''
 name=''
 work=''
+stub_pid=''
 cleanup_resources=false
 
 copy_e2e_artifacts() {
@@ -33,6 +34,7 @@ cleanup() {
   trap - EXIT TERM INT
   set +e
   copy_e2e_artifacts
+  if [[ -n "$stub_pid" ]]; then kill "$stub_pid" 2>/dev/null || true; fi
   if [[ $cleanup_resources == true ]]; then
     if (( status != 0 )) && [[ -n "$output" ]]; then docker logs "$name-app" > "$output/fixture-app.log" 2>&1 || true; fi
     docker rm -fv "$name-app" "$name-pg" >/dev/null 2>&1 || true
@@ -143,6 +145,89 @@ node qa/sandbox-check.cjs
 docker exec "$name-pg" psql -U aiteam_e2e -d aiteam_e2e -v ON_ERROR_STOP=1 -c 'DELETE FROM controller' > "$output/fixture-zero.log"
 export AI_TEAM_E2E_MODE=zero
 node qa/sandbox-check.cjs
+
+# order counterexamples run ai-team-sandbox/prepare-order.sh (the same file start.sh runs) against
+# the disposable fixture only.  The main deployment is read, never written: its stored order JAR is
+# streamed out of the container to reproduce "JAR uploaded, Endpoint not created yet".
+curl --fail --silent --show-error "$base/ws/getEndpoints" -o "$output/main-endpoints.json"
+main_order_jar=$(python3 - "$output/main-endpoints.json" <<'PY'
+import json,re,sys
+rows=[r for r in json.load(open(sys.argv[1],encoding="utf-8")).get("data") or [] if r.get("publishUri")=="order"]
+if len(rows)!=1 or not re.fullmatch(r"[0-9A-Za-z._-]+\.jar",rows[0].get("jarFileName") or ""): raise SystemExit("E2E_ORDER_MAIN_JAR_UNKNOWN")
+print(rows[0]["jarFileName"])
+PY
+)
+docker exec "${apps[0]}" cat -- "/data/jars/$main_order_jar" > "$work/order.jar"
+pg_password=$(sed -n 's/^POSTGRES_PASSWORD=//p' "$work/postgres.env")
+order_env=(ORDER_JAR="$work/order.jar" ORDER_APP_CONTAINER="$name-app" ORDER_PG_CONTAINER="$name-pg"
+  ORDER_PG_USER=aiteam_e2e ORDER_PG_DB=aiteam_e2e ORDER_PG_PASSWORD="$pg_password")
+fixture_counts() {
+  local files rows
+  files=$(docker exec "$name-app" sh -c 'ls -1 /data/jars 2>/dev/null | grep -c "[.]jar$" || true')
+  rows=$(docker exec "$name-pg" psql -U aiteam_e2e -d aiteam_e2e -v ON_ERROR_STOP=1 -Atqc 'SELECT count(*) FROM jar_file')
+  [[ $files =~ ^[0-9]+$ && $rows =~ ^[0-9]+$ ]] || { echo "E2E_ORDER_COUNT_FAILED files=$files rows=$rows" >&2; return 1; }
+  echo "$files $rows"
+}
+# (1) resume: upload once without creating the Endpoint, then prepare must reuse that JAR.
+curl --fail --silent --show-error --form "file=@$work/order.jar" "$fixture/common/uploadJarFile" -o "$output/order-resume-upload.json"
+python3 - "$output/order-resume-upload.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1],encoding="utf-8"))
+if d.get("code")!=200 or not (d.get("data") or {}).get("jarFileId"): raise SystemExit("E2E_ORDER_RESUME_SETUP_FAILED")
+PY
+counts=$(fixture_counts)
+read -r jars_before rows_before <<< "$counts"
+set +e
+env "${order_env[@]}" ORDER_BASE_URL="$fixture" bash ai-team-sandbox/prepare-order.sh > "$output/order-resume.log" 2>&1
+resume_exit=$?
+set -e
+counts=$(fixture_counts)
+read -r jars_after rows_after <<< "$counts"
+echo "ORDER_COUNTEREXAMPLE_LOG_BEGIN resume"; cat "$output/order-resume.log"; echo "ORDER_COUNTEREXAMPLE_LOG_END resume"
+echo "ORDER_RESUME_RESULT exit=$resume_exit jar_files=$jars_before->$jars_after jar_rows=$rows_before->$rows_after"
+(( resume_exit == 0 )) && [[ $jars_before == "$jars_after" && $rows_before == "$rows_after" ]] \
+  && grep -q '^ORDER_JAR_REUSED: ' "$output/order-resume.log" && ! grep -q 'ORDER_JAR_UPLOADED' "$output/order-resume.log" \
+  && grep -q '^ORDER_MOCKS_READY: ' "$output/order-resume.log" \
+  || { echo 'E2E_ORDER_RESUME_FAILED'; exit 15; }
+echo 'ORDER_COUNTEREXAMPLE_PASS resume'
+# (2) transport failure: nothing listens on 127.0.0.1:9 (discard port).
+set +e
+env "${order_env[@]}" ORDER_BASE_URL='http://127.0.0.1:9/dynamic-api' bash ai-team-sandbox/prepare-order.sh > "$output/order-transport.log" 2>&1
+transport_exit=$?
+set -e
+echo "ORDER_COUNTEREXAMPLE_LOG_BEGIN transport"; cat "$output/order-transport.log"; echo "ORDER_COUNTEREXAMPLE_LOG_END transport"
+echo "ORDER_TRANSPORT_RESULT exit=$transport_exit"
+(( transport_exit == 22 )) && grep -Eq '^ORDER_API_TRANSPORT_ERROR op=ORDER_[A-Z_]+ ' "$output/order-transport.log" \
+  || { echo 'E2E_ORDER_TRANSPORT_FAILED'; exit 15; }
+echo 'ORDER_COUNTEREXAMPLE_PASS transport'
+# (3) parse failure: a local stub answers every request with HTTP 200 and a non-JSON body.
+cat > "$work/stub.py" <<'PY'
+import http.server,sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self):
+        body=b"<html>not json</html>"
+        self.send_response(200);self.send_header("Content-Type","text/html");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+    do_GET=do_POST=reply
+    def log_message(self,*args): pass
+server=http.server.HTTPServer(("127.0.0.1",0),Handler)
+open(sys.argv[1],"w").write(str(server.server_address[1]))
+server.serve_forever()
+PY
+python3 "$work/stub.py" "$work/stub-port" &
+stub_pid=$!
+for _ in $(seq 1 20); do [[ -s "$work/stub-port" ]] && break; sleep 0.5; done
+[[ -s "$work/stub-port" ]] || { echo 'E2E_ORDER_STUB_NOT_READY'; exit 15; }
+set +e
+env "${order_env[@]}" ORDER_BASE_URL="http://127.0.0.1:$(cat "$work/stub-port")/dynamic-api" bash ai-team-sandbox/prepare-order.sh > "$output/order-parse.log" 2>&1
+parse_exit=$?
+set -e
+kill "$stub_pid" 2>/dev/null || true
+stub_pid=''
+echo "ORDER_COUNTEREXAMPLE_LOG_BEGIN parse"; cat "$output/order-parse.log"; echo "ORDER_COUNTEREXAMPLE_LOG_END parse"
+echo "ORDER_PARSE_RESULT exit=$parse_exit"
+(( parse_exit == 23 )) && grep -Eq '^ORDER_API_PARSE_ERROR op=ORDER_[A-Z_]+ ' "$output/order-parse.log" \
+  || { echo 'E2E_ORDER_PARSE_FAILED'; exit 15; }
+echo 'ORDER_COUNTEREXAMPLE_PASS parse'
 count=$(python3 - "$output" <<'PY'
 import json,sys
 from pathlib import Path

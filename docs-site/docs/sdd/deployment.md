@@ -138,18 +138,20 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 | WSDL | `{沙箱入口}/dynamic-api/webservice/order?wsdl` |
 | Mock | `getOrder`／`A001`、`getOrderStatus`／`A001`（管理 API 的 `serviceType` 為 `ENDPOINT`） |
 
-新建 Endpoint 與 Mock 後，腳本會明確啟用並重新查詢，只有唯一一筆且欄位、內容與狀態完全相符才算完成。已存在的 `order` 資料只有在欄位與 JAR 內容摘要完全相符時才會重用；重複、內容衝突或 JAR 內容不同時會中止，不覆寫既有資料。Gradle 每次打包都會寫入新的 ZIP 時間戳記，整個 JAR 檔的 SHA-256 每次都不同，所以不能拿來比對。JAR 內容摘要的算法是：列出所有檔案 entry（目錄 entry 沒有內容，不列入；`META-INF/MANIFEST.MF` 不含建置時間，照常列入），依 entry 名稱排序，各自計算解壓後內容的 SHA-256，再把每筆「名稱、NUL、該 entry 的 SHA-256、換行」依序合併計算一個總 SHA-256。本機剛建好的 JAR 與容器內 `/data/jars/{jarFileName}`（以 `docker cp` 取出）用同一算法比對；容器內缺檔、無法讀取或摘要不同時，以 `ORDER_ENDPOINT_CONFLICT` 及結束碼 34 中止。部署輸出的 `ORDER_JAR_READY` 會顯示 `content_sha256`。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault（faultcode 的 QName local part 必須完全等於 `Server`，`NotServer` 不算通過）。
+新建 Endpoint 與 Mock 後，腳本會明確啟用並重新查詢，只有唯一一筆且欄位、內容與狀態完全相符才算完成。已存在的 `order` 資料只有在欄位與 JAR 內容摘要完全相符時才會重用；重複、內容衝突或 JAR 內容不同時會中止，不覆寫既有資料。Gradle 每次打包都會寫入新的 ZIP 時間戳記，整個 JAR 檔的 SHA-256 每次都不同，所以不能拿來比對。JAR 內容摘要的算法是：列出所有檔案 entry（目錄 entry 沒有內容，不列入；`META-INF/MANIFEST.MF` 不含建置時間，照常列入），依 entry 名稱排序，各自計算解壓後內容的 SHA-256，再把每筆「名稱、NUL、該 entry 的 SHA-256、換行」依序合併計算一個總 SHA-256。本機剛建好的 JAR 與容器內 `/data/jars/{jarFileName}`（以 `docker exec … cat` 讀出）用同一算法比對；容器內缺檔、無法讀取或摘要不同時，以 `ORDER_ENDPOINT_CONFLICT` 及結束碼 34 中止。部署輸出的 `ORDER_JAR_READY` 會顯示 `content_sha256`。
+
+上述準備步驟（JAR 摘要、接續、上傳、Endpoint 與 Mock 的建立與啟用）放在獨立腳本 `ai-team-sandbox/prepare-order.sh`。`start.sh` 在確認既有 RESTful 服務未變動後呼叫它，並傳入 `ORDER_BASE_URL`、`ORDER_JAR`、`ORDER_APP_CONTAINER`，以及 PostgreSQL 容器、帳號、資料庫和密碼（`ORDER_PG_*`）。腳本以非零結束時，`start.sh` 會以同一個結束碼失敗並觸發映像回復。缺少輸入時輸出 `ORDER_PREPARE_INPUT_INVALID`（結束碼 40）。驗收 Runner 也會對暫存的 fixture 實例執行同一份腳本，見下一節。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault（faultcode 的 QName local part 必須完全等於 `Server`，`NotServer` 不算通過）。
 
 這項保護不是資料庫交易：容器映像回復不會自動回復 PostgreSQL 或 JAR 目錄。若 JAR 上傳完成後、Endpoint 建立前中斷，會留下一份未被引用的 JAR。重跑時只要 `order` Endpoint 還不存在，腳本會先接續這份 JAR，不再上傳：
 
-1. 以 `docker cp` 取出容器內整個 `/data/jars`，用同一算法計算每個 `{UUID}.jar` 的內容摘要，找出與本次建置相同的檔案（無法讀取的其他 JAR 會略過）。
+1. 以 `docker exec … tar` 串流取出容器內整個 `/data/jars`（具名 volume 與 tmpfs 都適用），用同一算法計算每個 `{UUID}.jar` 的內容摘要，找出與本次建置相同的檔案（無法讀取的其他 JAR 會略過）。
 2. 以唯讀查詢在 PostgreSQL 的 `JAR_FILE` 找出這些檔名的資料列；只有 `STATUS='I'`（未使用）且沒有任何 Endpoint 或 RESTful 服務引用的才算可接續。部署輸出 `ORDER_JAR_STORED_CANDIDATES: content_match=<內容相符數> reusable=<可接續數>`。
 3. 可接續恰好一份時輸出 `ORDER_JAR_REUSED: jarFileId=… jarFileName=…`，直接用它建立 Endpoint；沒有時才上傳並輸出 `ORDER_JAR_UPLOADED`；超過一份時以 `ORDER_JAR_AMBIGUOUS` 及結束碼 39 中止，需由人工確認要保留哪一份。
 4. 建立 Endpoint 後仍會依前段取出 `/data/jars/{jarFileName}` 重新比對摘要，對不上時以 `ORDER_ENDPOINT_CONFLICT` 中止。
 
 無法取出 `/data/jars` 時輸出 `ORDER_JAR_STORE_UNREADABLE`（結束碼 37），唯讀查詢失敗時輸出 `ORDER_JAR_LOOKUP_FAILED`（結束碼 38）。所有路徑都不會刪除、停用或覆寫既有 Endpoint、RESTful 服務、Mock 或 JAR。資料庫與 JAR 仍須依前節一起備份及還原。
 
-管理 API 每一步都會檢查 HTTP 狀態與回應的 `code`，任一層失敗都以非零結束碼中止，並在標記中寫出步驟名稱（`ORDER_*` 步驟用 `ORDER_API_` 前綴，其他步驟用 `MANAGER_API_`）：
+管理 API 每一步都會檢查 HTTP 狀態與回應的 `code`，任一層失敗都以非零結束碼中止，並在標記中寫出步驟名稱（`prepare-order.sh` 的 `ORDER_*` 步驟用 `ORDER_API_` 前綴，`start.sh` 其他步驟用 `MANAGER_API_`）：
 
 | 標記 | 結束碼 | 情況 |
 |---|---|---|
@@ -165,6 +167,16 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 Runner 直接以 Chromium 開啟已部署的管理介面，以真實清單 API 比對側欄筆數、頁面統計與各列識別，並做並行 API 查詢與反覆切頁。main 模式也會確認 `order` 列已啟用、Mock 筆數為 2，並以真實 WSDL 與 SOAP 請求驗證兩個 A001 成功回應及 B999 Fault。沒有 page.route、API Mock 或 Next.js 本機預覽。
 
 固定 3 筆 SOAP、4 筆 RESTful 及 RESTful 0 筆的邊界資料，使用沙箱內同一個 immutable 應用映像及獨立的暫存 PostgreSQL 容器驗證；不清空或改寫既有服務資料。零筆情境除了檢查側欄數字與無資料列，也要確認 RESTful 頁面標題及空清單訊息已顯示。暫存容器／網路由本次作業命名，結束時清除；既有截圖、各情境 JSON 與失敗紀錄仍留在目標的專案 e2e-runs 目錄。main、fixtures、zero 三份原始 JSON 也會在固定執行器 stdout 中逐份輸出，每份附上 SHA-256、預期 HEAD 與已核對的部署建置指紋，並遮蔽 URL 中可能出現的使用者資訊。這些隔離資料情境與主服務的唯讀驗證分開記錄。
+
+zero 模式之後，Runner 在同一個暫存 fixture 實例執行 `ai-team-sandbox/prepare-order.sh` 的三個反例；主服務只被讀取（以 `docker exec … cat` 讀出 `order` Endpoint 正在使用的 JAR），不會寫入：
+
+| 反例 | 做法 | 通過條件 |
+|---|---|---|
+| 上傳後中斷接續 | 先對 fixture 上傳同內容 JAR、不建立 Endpoint，再執行腳本 | 結束碼 0；輸出 `ORDER_JAR_REUSED`、`ORDER_MOCKS_READY`，沒有 `ORDER_JAR_UPLOADED`；fixture `/data/jars` 的 JAR 檔數與 `JAR_FILE` 筆數前後相同 |
+| 傳輸失敗 | `ORDER_BASE_URL` 指向沒有服務的 `127.0.0.1:9` | 結束碼 22，輸出 `ORDER_API_TRANSPORT_ERROR op=<步驟>` |
+| 回應無法解析 | 本機替身服務對所有請求回 HTTP 200 與非 JSON 本文 | 結束碼 23，輸出 `ORDER_API_PARSE_ERROR op=<步驟>` |
+
+各反例的完整輸出會以 `ORDER_COUNTEREXAMPLE_LOG_BEGIN <名稱>`／`ORDER_COUNTEREXAMPLE_LOG_END <名稱>` 夾住印在 stdout，並保存為 e2e-runs 目錄的 `order-resume.log`、`order-transport.log`、`order-parse.log`；結果行為 `ORDER_RESUME_RESULT`、`ORDER_TRANSPORT_RESULT`、`ORDER_PARSE_RESULT`，通過時輸出 `ORDER_COUNTEREXAMPLE_PASS <名稱>`，任一項不符時以 `E2E_ORDER_*_FAILED` 及結束碼 15 中止。
 
 沙箱瀏覽器程式另把每個模式的 PNG 截圖與 WebM 錄影寫入 `nextjs-dynamic-api-manager/test-results/sandbox-main/`、`sandbox-fixtures/`、`sandbox-zero/`；先關閉 browser context，待錄影完成寫入後才關閉 browser。`qa/sandbox-e2e.sh` 不論成功或失敗都會執行結束處理：若 `AI_TEAM_E2E_ARTIFACTS` 已設定且非空，只把 `test-results` 下的 `.png`、`.webm` 依原相對子目錄複製到指定目錄；未設定、空字串或來源目錄不存在時略過。複製或清理發生錯誤不會覆蓋原本的測試結束碼，其他副檔名也不會複製。
 
