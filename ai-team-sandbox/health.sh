@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+api() {
+  local label="$1" out="$2" status
+  shift 2
+  status="$(curl --silent --show-error --output "${out}" --write-out '%{http_code}' "$@")"
+  [[ "${status}" == 200 ]] || { echo "${label}_HTTP_ERROR: ${status} body=$(<"${out}")" >&2; exit 12; }
+  python3 - "${out}" "${label}" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1],encoding="utf-8"))
+if d.get("code")!=200: raise SystemExit(f"{sys.argv[2]}_API_ERROR: code={d.get('code')} message={d.get('message')}")
+PY
+}
+
+# Formal deployment check (default).  Defined first and called at the end of
+# the file, after check_order is defined.
+check_deployment() {
 state_dir="${AI_TEAM_SANDBOX_HOME:?}/dynamic-api"
 deployment_file="${state_dir}/restful-deployment.json"
 credential_file="${state_dir}/postgres.env"
@@ -39,17 +54,6 @@ done
 
 base="http://127.0.0.1:${port}/dynamic-api"
 tmp="$(mktemp -d)"; trap 'rm -rf "${tmp}"' EXIT
-api() {
-  local label="$1" out="$2" status
-  shift 2
-  status="$(curl --silent --show-error --output "${out}" --write-out '%{http_code}' "$@")"
-  [[ "${status}" == 200 ]] || { echo "${label}_HTTP_ERROR: ${status} body=$(<"${out}")" >&2; exit 12; }
-  python3 - "${out}" "${label}" <<'PY'
-import json,sys
-d=json.load(open(sys.argv[1],encoding="utf-8"))
-if d.get("code")!=200: raise SystemExit(f"{sys.argv[2]}_API_ERROR: code={d.get('code')} message={d.get('message')}")
-PY
-}
 
 homepage="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "${base}/")"
 [[ "${homepage}" =~ ^2[0-9][0-9]$ ]] || { echo "HOMEPAGE_HTTP_ERROR: ${homepage}" >&2; exit 13; }
@@ -111,6 +115,30 @@ else
   failures+=("openapi_status=${openapi_status}")
 fi
 
+check_order
+
+for suffix in /wsdl /wsdl/; do
+  code="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "${base}${suffix}")"
+  if [[ "${code}" != 200 ]]; then
+    failures+=("wsdl_route_${suffix}=${code}")
+    printf 'WSDL_ROUTE_FAIL %s HTTP %s\n' "${suffix}" "${code}"
+  else
+    printf 'WSDL_ROUTE_PASS %s HTTP %s\n' "${suffix}" "${code}"
+  fi
+done
+
+if (( ${#failures[@]} > 0 )); then
+  echo "HEALTH_FAILURES: ${failures[*]} company_route=${company_status} example_route=${example_status} inventory_route=${inventory_status} b2c_route=${b2c_status} openapi=${openapi_status} order_wsdl=${order_wsdl_status} order_get=${order_get_status:-not-run} order_status=${order_status_status:-not-run} order_fault=${order_fault_status:-not-run}" >&2
+  exit 16
+fi
+
+echo "HEALTHY: project=dynamic-api-sandbox port=${port} homepage=${homepage} container_health=${health} database=postgresql postgres_health=${postgres_health} postgres_image=${postgres_image} postgres_version_num=${postgres_version} flyway_migrations=1 schema_tables=4 controllers_in_postgres=4 company_mock_in_postgres=1 sqlite_volumes_preserved=${#expected_sqlite_volumes[@]} abandoned_postgres_volume_preserved=true controllers=company,example,inventory,b2c active=true unique=true openapi=${openapi_status} company_route=${company_status} example_route=${example_status} inventory_route=${inventory_status} b2c_route=${b2c_status} order_endpoint=active order_mocks=getOrder/A001,getOrderStatus/A001 order_wsdl=${order_wsdl_status} order_get=${order_get_status} order_status=${order_status_status} order_fault=${order_fault_status}"
+exit 0
+}
+
+# Order SOAP checks.  Each check appends its own label to failures[]; the
+# caller prints HEALTHY only after every check ran and failures[] is empty.
+check_order() {
 api order_endpoints "${tmp}/order-endpoints.json" "${base}/ws/getEndpoints"
 if ! python3 - "${tmp}/order-endpoints.json" <<'PY'
 import json,sys
@@ -210,20 +238,26 @@ if faultcode_local!="Server" or expected not in values.get("faultstring",""):
     raise SystemExit(f"ORDER_FAULT_MISMATCH: {values}")
 PY
 then failures+=("order_fault=invalid"); fi
+}
 
-for suffix in /wsdl /wsdl/; do
-  code="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "${base}${suffix}")"
-  if [[ "${code}" != 200 ]]; then
-    failures+=("wsdl_route_${suffix}=${code}")
-    printf 'WSDL_ROUTE_FAIL %s HTTP %s\n' "${suffix}" "${code}"
-  else
-    printf 'WSDL_ROUTE_PASS %s HTTP %s\n' "${suffix}" "${code}"
+# Isolated order-only mode, used only by qa/sandbox-e2e.sh against a disposable
+# fixture (or a fault-injecting proxy in front of it).  When
+# HEALTH_ORDER_BASE_URL is unset the formal deployment check below runs exactly
+# as before; when set it must be a loopback Dynamic API base URL, and only the
+# order SOAP checks run (Endpoint, two Mocks, WSDL, two A001 calls, B999 Fault).
+if [[ -n "${HEALTH_ORDER_BASE_URL:-}" ]]; then
+  [[ "${HEALTH_ORDER_BASE_URL}" =~ ^http://127\.0\.0\.1:[0-9]+/dynamic-api$ ]] \
+    || { echo "HEALTH_ORDER_BASE_URL_INVALID: ${HEALTH_ORDER_BASE_URL}" >&2; exit 24; }
+  base="${HEALTH_ORDER_BASE_URL}"
+  tmp="$(mktemp -d)"; trap 'rm -rf "${tmp}"' EXIT
+  failures=()
+  check_order
+  if (( ${#failures[@]} > 0 )); then
+    echo "HEALTH_FAILURES: ${failures[*]}" >&2
+    echo "HEALTH_ORDER_STATUS: order_wsdl=${order_wsdl_status:-not-run} order_get=${order_get_status:-not-run} order_status=${order_status_status:-not-run} order_fault=${order_fault_status:-not-run}" >&2
+    exit 16
   fi
-done
-
-if (( ${#failures[@]} > 0 )); then
-  echo "HEALTH_FAILURES: ${failures[*]} company_route=${company_status} example_route=${example_status} inventory_route=${inventory_status} b2c_route=${b2c_status} openapi=${openapi_status} order_wsdl=${order_wsdl_status} order_get=${order_get_status:-not-run} order_status=${order_status_status:-not-run} order_fault=${order_fault_status:-not-run}" >&2
-  exit 16
+  echo "HEALTHY: scope=order base=${base} order_endpoint=active order_mocks=getOrder/A001,getOrderStatus/A001 order_wsdl=${order_wsdl_status} order_get=${order_get_status} order_status=${order_status_status} order_fault=${order_fault_status}"
+  exit 0
 fi
-
-echo "HEALTHY: project=dynamic-api-sandbox port=${port} homepage=${homepage} container_health=${health} database=postgresql postgres_health=${postgres_health} postgres_image=${postgres_image} postgres_version_num=${postgres_version} flyway_migrations=1 schema_tables=4 controllers_in_postgres=4 company_mock_in_postgres=1 sqlite_volumes_preserved=${#expected_sqlite_volumes[@]} abandoned_postgres_volume_preserved=true controllers=company,example,inventory,b2c active=true unique=true openapi=${openapi_status} company_route=${company_status} example_route=${example_status} inventory_route=${inventory_status} b2c_route=${b2c_status} order_endpoint=active order_mocks=getOrder/A001,getOrderStatus/A001 order_wsdl=${order_wsdl_status} order_get=${order_get_status} order_status=${order_status_status} order_fault=${order_fault_status}"
+check_deployment

@@ -48,7 +48,9 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
-# This administrator-pinned runner never intercepts an API or starts a Next.js preview server.
+# This administrator-pinned runner never intercepts an API used by the browser checks or starts a
+# Next.js preview server.  The only proxy is the fault-injecting one in front of the disposable
+# fixture, used solely for the health.sh counterexamples below.
 [[ ${AI_TEAM_E2E_EXPECTED_HEAD:-} =~ ^[0-9a-f]{40,64}$ ]] || { echo 'E2E_EXPECTED_HEAD_INVALID'; exit 10; }
 echo '69dc07b084baebbffeb55f07ed74c4c874a3ee911cfd3c1a8f1e11b36cbb5a18  qa/source-fingerprint.py' | sha256sum -c - >/dev/null
 echo 'c57f4a810120db28e122dd67e0d153261d3d30c938b4d25167a6f6e29ff8add1  qa/sandbox-check.cjs' | sha256sum -c - >/dev/null
@@ -101,6 +103,45 @@ name="dynamic-api-e2e-${run:0:12}"
 work="/home/aiteam-docker/.cache/$name"
 install -d -m 755 -o aiteam-docker -g aiteam-docker "$work"
 cleanup_resources=true
+
+# Offline order plain JAR from this commit's source (already proved equal to the deployed
+# build fingerprint above), built in an isolated copy and checked entry by entry on the
+# very same artifact.  No network: Gradle runs with --offline against the cache that
+# ai-team-sandbox/start.sh filled with the same Gradle distribution.
+order_gradle="$state/tools/gradle-8.7/bin/gradle"
+[[ -x "$order_gradle" ]] || { echo "E2E_ORDER_JAR_GRADLE_MISSING $order_gradle"; exit 17; }
+order_src="$work/order-jar-build"
+mkdir -p "$order_src"
+tar -C endpoints/order-endpoint --exclude=./build --exclude=./.gradle -cf - . | tar -C "$order_src" -xf -
+set +e
+"$order_gradle" --offline --no-daemon -p "$order_src" clean jar > "$output/order-jar-build.log" 2>&1
+order_build_exit=$?
+set -e
+echo "E2E_ORDER_JAR_BUILD mode=offline exit=$order_build_exit log=$output/order-jar-build.log"
+(( order_build_exit == 0 )) || { tail -n 60 "$output/order-jar-build.log"; echo 'E2E_ORDER_JAR_OFFLINE_BUILD_FAILED'; exit 17; }
+order_artifact="$output/order-endpoint-1.0-plain.jar"
+cp -- "$order_src/build/libs/order-endpoint-1.0-plain.jar" "$order_artifact"
+python3 - "$order_artifact" "$output/order-jar-entries.txt" <<'PY' || { echo 'E2E_ORDER_JAR_ENTRY_ASSERT_FAILED'; exit 17; }
+import hashlib,sys,zipfile
+path,listing=sys.argv[1],sys.argv[2]
+with zipfile.ZipFile(path) as archive:
+    if archive.testzip() is not None: raise SystemExit("E2E_ORDER_JAR_CORRUPT")
+    names=[info.filename for info in archive.infolist()]
+open(listing,"w",encoding="utf-8").write("".join(n+"\n" for n in names))
+print(f"E2E_ORDER_JAR_ARTIFACT path={path} sha256={hashlib.sha256(open(path,'rb').read()).hexdigest()} entries={len(names)}")
+print("E2E_ORDER_JAR_ENTRIES_BEGIN"); print("".join(n+"\n" for n in names),end=""); print("E2E_ORDER_JAR_ENTRIES_END")
+required="com/sample/order/webservice/impl/OrderWebServiceImpl.class"
+checks=[("required",required,sum(n==required for n in names),1),
+        ("forbidden","BOOT-INF/",sum(n.startswith("BOOT-INF/") for n in names),0),
+        ("forbidden","com/dynamicapi/",sum(n.startswith("com/dynamicapi/") for n in names),0)]
+failed=False
+for kind,entry,count,want in checks:
+    ok=count==want; failed|=not ok
+    print(f"E2E_ORDER_JAR_ASSERT {kind}={entry} count={count} expected={want} {'PASS' if ok else 'FAIL'}")
+if failed: raise SystemExit(1)
+PY
+echo 'E2E_ORDER_JAR_PASS order-endpoint-1.0-plain.jar'
+rm -rf -- "$order_src"
 python3 - "$work" "$name-pg" <<'PY'
 from pathlib import Path
 import os,secrets,sys
@@ -228,6 +269,122 @@ echo "ORDER_PARSE_RESULT exit=$parse_exit"
 (( parse_exit == 23 )) && grep -Eq '^ORDER_API_PARSE_ERROR op=ORDER_[A-Z_]+ ' "$output/order-parse.log" \
   || { echo 'E2E_ORDER_PARSE_FAILED'; exit 15; }
 echo 'ORDER_COUNTEREXAMPLE_PASS parse'
+
+# health.sh SOAP checks, run in order-only mode (HEALTH_ORDER_BASE_URL) against the
+# disposable fixture that the resume case left fully prepared.  First the fixture itself
+# and an unmodified pass-through proxy must be HEALTHY; then every failure case starts a
+# fresh proxy that injects exactly one fault, and must exit non-zero, name the failed
+# check, and never print HEALTHY.  The main deployment is never touched here.
+cat > "$work/health-proxy.py" <<'PY'
+import http.server,json,re,sys,urllib.error,urllib.request
+upstream,mode,port_file,applied_file=sys.argv[1:5]
+def applied():
+    open(applied_file,"a").write(mode+"\n")
+def drop_rows(data,predicate):
+    d=json.loads(data);rows=d.get("data") or [];kept=[r for r in rows if not predicate(r)]
+    if len(kept)==len(rows): return data
+    d["data"]=kept;applied();return json.dumps(d,ensure_ascii=False).encode("utf-8")
+def sub(pattern,replacement,data):
+    out,n=re.subn(pattern,replacement,data,count=1)
+    if n: applied()
+    return out
+def mutate(path,body,status,data):
+    soap=path=="/dynamic-api/webservice/order"
+    if mode=="endpoint_missing" and path.startswith("/dynamic-api/ws/getEndpoints"):
+        return status,drop_rows(data,lambda r:r.get("publishUri")=="order")
+    if mode in ("getorder_mock_missing","getorderstatus_mock_missing") and path.startswith("/dynamic-api/common/getResponseList"):
+        method="getOrder" if mode=="getorder_mock_missing" else "getOrderStatus"
+        return status,drop_rows(data,lambda r:r.get("method")==method)
+    if mode=="wsdl_operation_missing" and path.startswith("/dynamic-api/webservice/order?") and "wsdl" in path.lower():
+        out=data.replace(b'name="getOrderStatus"',b'name="removedOperation"')
+        if out!=data: applied()
+        return status,out
+    status_element=rb'(<(?:[\w.-]+:)?status\b[^>]*>)\s*SHIPPED\s*(</)'
+    if mode=="getorder_a001_wrong" and soap and b"GetOrderRequest" in body and b"A001" in body:
+        return status,sub(status_element,rb"\1CANCELLED\2",data)
+    if mode=="getorderstatus_a001_wrong" and soap and b"GetOrderStatusRequest" in body and b"A001" in body:
+        return status,sub(status_element,rb"\1CANCELLED\2",data)
+    if mode=="b999_http_200" and soap and b"B999" in body and status!=200:
+        applied();return 200,data
+    if mode=="b999_faultcode_notserver" and soap and b"B999" in body:
+        return status,sub(rb'(<(?:[\w.-]+:)?faultcode\b[^>]*>\s*(?:[\w.-]+:)?)Server(\s*</)',rb"\1NotServer\2",data)
+    return status,data
+class Handler(http.server.BaseHTTPRequestHandler):
+    def forward(self):
+        length=int(self.headers.get("Content-Length") or 0)
+        body=self.rfile.read(length) if length else b""
+        headers={k:v for k,v in self.headers.items() if k.lower() in ("content-type","soapaction","accept")}
+        request=urllib.request.Request(upstream+self.path,data=body if self.command=="POST" else None,headers=headers,method=self.command)
+        try:
+            with urllib.request.urlopen(request,timeout=60) as r: status,ctype,data=r.status,r.headers.get("Content-Type",""),r.read()
+        except urllib.error.HTTPError as e: status,ctype,data=e.code,e.headers.get("Content-Type",""),e.read()
+        status,data=mutate(self.path,body,status,data)
+        self.send_response(status)
+        if ctype: self.send_header("Content-Type",ctype)
+        self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+    do_GET=do_POST=forward
+    def log_message(self,*args): pass
+server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Handler)
+open(port_file,"w").write(str(server.server_address[1]))
+server.serve_forever()
+PY
+fixture_origin="http://127.0.0.1:$fixture_port"
+start_health_proxy() {
+  local mode="$1"
+  rm -f -- "$work/health-proxy-port" "$work/health-proxy-$mode.applied"
+  python3 "$work/health-proxy.py" "$fixture_origin" "$mode" "$work/health-proxy-port" "$work/health-proxy-$mode.applied" &
+  stub_pid=$!
+  for _ in $(seq 1 20); do [[ -s "$work/health-proxy-port" ]] && break; sleep 0.5; done
+  [[ -s "$work/health-proxy-port" ]] || { echo "E2E_HEALTH_PROXY_NOT_READY $mode"; exit 16; }
+  health_target="http://127.0.0.1:$(cat "$work/health-proxy-port")/dynamic-api"
+}
+stop_health_proxy() {
+  kill "$stub_pid" 2>/dev/null || true
+  wait "$stub_pid" 2>/dev/null || true
+  stub_pid=''
+}
+# run_health_case <case> <target> <expected HEALTH_FAILURES list or "healthy"> [marker]
+run_health_case() {
+  local case="$1" target="$2" expected="$3" marker="${4:-}" log="$output/health-$1.log" rc
+  set +e
+  HEALTH_ORDER_BASE_URL="$target" bash ai-team-sandbox/health.sh > "$log" 2>&1
+  rc=$?
+  set -e
+  echo "HEALTH_CASE_LOG_BEGIN $case"; cat "$log"; echo "HEALTH_CASE_LOG_END $case"
+  echo "HEALTH_CASE_RESULT case=$case exit=$rc"
+  if [[ $expected == healthy ]]; then
+    (( rc == 0 )) && grep -q '^HEALTHY: scope=order ' "$log" && ! grep -q '^HEALTH_FAILURES:' "$log" \
+      || { echo "E2E_HEALTH_CASE_FAILED $case"; exit 16; }
+  else
+    (( rc != 0 )) && ! grep -q 'HEALTHY' "$log" && grep -Fxq "HEALTH_FAILURES: $expected" "$log" \
+      && { [[ -z $marker ]] || grep -Fq -- "$marker" "$log"; } \
+      && grep -Fxq "${case}" "$work/health-proxy-$case.applied" 2>/dev/null \
+      || { echo "E2E_HEALTH_CASE_FAILED $case"; exit 16; }
+  fi
+  echo "HEALTH_CASE_PASS $case"
+}
+run_health_case fixture "$fixture" healthy
+start_health_proxy passthrough
+run_health_case passthrough "$health_target" healthy
+[[ ! -e "$work/health-proxy-passthrough.applied" ]] || { echo 'E2E_HEALTH_PROXY_ALTERED_PASSTHROUGH'; exit 16; }
+stop_health_proxy
+health_cases=(
+  "endpoint_missing|order_endpoint=invalid|ORDER_ENDPOINT_STATE_MISMATCH"
+  "getorder_mock_missing|order_mocks=invalid|ORDER_MOCK_STATE_MISMATCH: key=('getOrder', 'A001')"
+  "getorderstatus_mock_missing|order_mocks=invalid|ORDER_MOCK_STATE_MISMATCH: key=('getOrderStatus', 'A001')"
+  "wsdl_operation_missing|order_wsdl=invalid|ORDER_WSDL_OPERATIONS_MISSING: ['getOrderStatus']"
+  "getorder_a001_wrong|order_get=invalid|ORDER_GET_RESPONSE_MISMATCH"
+  "getorderstatus_a001_wrong|order_status=invalid|ORDER_STATUS_RESPONSE_MISMATCH"
+  "b999_http_200|order_fault_status=200|order_fault=200"
+  "b999_faultcode_notserver|order_fault=invalid|ORDER_FAULT_MISMATCH"
+)
+for entry in "${health_cases[@]}"; do
+  IFS='|' read -r health_case health_expected health_marker <<< "$entry"
+  start_health_proxy "$health_case"
+  run_health_case "$health_case" "$health_target" "$health_expected" "$health_marker"
+  stop_health_proxy
+done
+echo "HEALTH_COUNTEREXAMPLES_PASS healthy=2 failures=${#health_cases[@]}"
 count=$(python3 - "$output" <<'PY'
 import json,sys
 from pathlib import Path

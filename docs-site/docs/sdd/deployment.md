@@ -140,7 +140,9 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 
 新建 Endpoint 與 Mock 後，腳本會明確啟用並重新查詢，只有唯一一筆且欄位、內容與狀態完全相符才算完成。已存在的 `order` 資料只有在欄位與 JAR 內容摘要完全相符時才會重用；重複、內容衝突或 JAR 內容不同時會中止，不覆寫既有資料。Gradle 每次打包都會寫入新的 ZIP 時間戳記，整個 JAR 檔的 SHA-256 每次都不同，所以不能拿來比對。JAR 內容摘要的算法是：列出所有檔案 entry（目錄 entry 沒有內容，不列入；`META-INF/MANIFEST.MF` 不含建置時間，照常列入），依 entry 名稱排序，各自計算解壓後內容的 SHA-256，再把每筆「名稱、NUL、該 entry 的 SHA-256、換行」依序合併計算一個總 SHA-256。本機剛建好的 JAR 與容器內 `/data/jars/{jarFileName}`（以 `docker exec … cat` 讀出）用同一算法比對；容器內缺檔、無法讀取或摘要不同時，以 `ORDER_ENDPOINT_CONFLICT` 及結束碼 34 中止。部署輸出的 `ORDER_JAR_READY` 會顯示 `content_sha256`。
 
-上述準備步驟（JAR 摘要、接續、上傳、Endpoint 與 Mock 的建立與啟用）放在獨立腳本 `ai-team-sandbox/prepare-order.sh`。`start.sh` 在確認既有 RESTful 服務未變動後呼叫它，並傳入 `ORDER_BASE_URL`、`ORDER_JAR`、`ORDER_APP_CONTAINER`，以及 PostgreSQL 容器、帳號、資料庫和密碼（`ORDER_PG_*`）。腳本以非零結束時，`start.sh` 會以同一個結束碼失敗並觸發映像回復。缺少輸入時輸出 `ORDER_PREPARE_INPUT_INVALID`（結束碼 40）。驗收 Runner 也會對暫存的 fixture 實例執行同一份腳本，見下一節。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault（faultcode 的 QName local part 必須完全等於 `Server`，`NotServer` 不算通過）。
+上述準備步驟（JAR 摘要、接續、上傳、Endpoint 與 Mock 的建立與啟用）放在獨立腳本 `ai-team-sandbox/prepare-order.sh`。`start.sh` 在確認既有 RESTful 服務未變動後呼叫它，並傳入 `ORDER_BASE_URL`、`ORDER_JAR`、`ORDER_APP_CONTAINER`，以及 PostgreSQL 容器、帳號、資料庫和密碼（`ORDER_PG_*`）。腳本以非零結束時，`start.sh` 會以同一個結束碼失敗並觸發映像回復。缺少輸入時輸出 `ORDER_PREPARE_INPUT_INVALID`（結束碼 40）。驗收 Runner 也會對暫存的 fixture 實例執行同一份腳本，見下一節。沙箱健康檢查會驗證 Endpoint、兩筆 Mock、WSDL namespace 與兩個 operation，並實際呼叫 `getOrder(A001)`、`getOrderStatus(A001)`，以及確認 `getOrder(B999)` 回傳 Server SOAP Fault（faultcode 的 QName local part 必須完全等於 `Server`，`NotServer` 不算通過）。每一項失敗都會記入失敗清單，全部檢查跑完後只要有任何失敗，就輸出 `HEALTH_FAILURES: …` 並以結束碼 16 結束，不會輸出 `HEALTHY`。
+
+`health.sh` 預設檢查正式部署（容器、PostgreSQL、RESTful 服務與上述 SOAP 項目），行為不受下列模式影響。只有設定 `HEALTH_ORDER_BASE_URL`（必須是 `http://127.0.0.1:<port>/dynamic-api`，否則以結束碼 24 中止）時，才只對該位址執行 order SOAP 檢查；通過輸出 `HEALTHY: scope=order …`，失敗輸出 `HEALTH_FAILURES: <失敗項目>` 與 `HEALTH_ORDER_STATUS: …` 並以結束碼 16 結束。這個模式只給驗收 Runner 對暫存 fixture 使用。
 
 這項保護不是資料庫交易：容器映像回復不會自動回復 PostgreSQL 或 JAR 目錄。若 JAR 上傳完成後、Endpoint 建立前中斷，會留下一份未被引用的 JAR。重跑時只要 `order` Endpoint 還不存在，腳本會先接續這份 JAR，不再上傳：
 
@@ -164,6 +166,8 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 
 新增的部署指紋由 `qa/source-fingerprint.py` 計算建置輸入，放在實際服務的 `/dynamic-api/_ai-team/source.json`。Runner 必須先核對這份指紋與本次提交來源一致；不能僅相信版本文字或模型報告。
 
+指紋相符後，Runner 把 `endpoints/order-endpoint`（不含 `build/`、`.gradle/`）複製到本次作業的暫存目錄，以 `start.sh` 下載的 Gradle 8.7 執行 `--offline --no-daemon clean jar`，不連網。建置記錄保存為 e2e-runs 目錄的 `order-jar-build.log`，產物複製為同目錄的 `order-endpoint-1.0-plain.jar`，entry 清單保存為 `order-jar-entries.txt`。Runner 對這同一份產物輸出 `E2E_ORDER_JAR_ARTIFACT`（路徑、SHA-256、entry 數）及 `E2E_ORDER_JAR_ENTRIES_BEGIN`／`END` 夾住的完整清單，再逐項輸出 `E2E_ORDER_JAR_ASSERT`：`com/sample/order/webservice/impl/OrderWebServiceImpl.class` 恰好 1 筆、`BOOT-INF/` 開頭 0 筆、`com/dynamicapi/` 開頭 0 筆。全部通過才輸出 `E2E_ORDER_JAR_PASS order-endpoint-1.0-plain.jar`；找不到 Gradle、離線建置失敗或任一斷言不符時以結束碼 17 中止。
+
 Runner 直接以 Chromium 開啟已部署的管理介面，以真實清單 API 比對側欄筆數、頁面統計與各列識別，並做並行 API 查詢與反覆切頁。main 模式也會確認 `order` 列已啟用、Mock 筆數為 2，並以真實 WSDL 與 SOAP 請求驗證兩個 A001 成功回應及 B999 Fault。沒有 page.route、API Mock 或 Next.js 本機預覽。
 
 固定 3 筆 SOAP、4 筆 RESTful 及 RESTful 0 筆的邊界資料，使用沙箱內同一個 immutable 應用映像及獨立的暫存 PostgreSQL 容器驗證；不清空或改寫既有服務資料。零筆情境除了檢查側欄數字與無資料列，也要確認 RESTful 頁面標題及空清單訊息已顯示。暫存容器／網路由本次作業命名，結束時清除；既有截圖、各情境 JSON 與失敗紀錄仍留在目標的專案 e2e-runs 目錄。main、fixtures、zero 三份原始 JSON 也會在固定執行器 stdout 中逐份輸出，每份附上 SHA-256、預期 HEAD 與已核對的部署建置指紋，並遮蔽 URL 中可能出現的使用者資訊。這些隔離資料情境與主服務的唯讀驗證分開記錄。
@@ -177,6 +181,21 @@ zero 模式之後，Runner 在同一個暫存 fixture 實例執行 `ai-team-sand
 | 回應無法解析 | 本機替身服務對所有請求回 HTTP 200 與非 JSON 本文 | 結束碼 23，輸出 `ORDER_API_PARSE_ERROR op=<步驟>` |
 
 各反例的完整輸出會以 `ORDER_COUNTEREXAMPLE_LOG_BEGIN <名稱>`／`ORDER_COUNTEREXAMPLE_LOG_END <名稱>` 夾住印在 stdout，並保存為 e2e-runs 目錄的 `order-resume.log`、`order-transport.log`、`order-parse.log`；結果行為 `ORDER_RESUME_RESULT`、`ORDER_TRANSPORT_RESULT`、`ORDER_PARSE_RESULT`，通過時輸出 `ORDER_COUNTEREXAMPLE_PASS <名稱>`，任一項不符時以 `E2E_ORDER_*_FAILED` 及結束碼 15 中止。
+
+接著 Runner 以 `HEALTH_ORDER_BASE_URL` 對同一個 fixture（接續反例已讓它完成 order 準備）執行 `health.sh` 的 SOAP 檢查。先確認 fixture 本身，以及不改內容的轉送代理都會通過（結束碼 0、輸出 `HEALTHY: scope=order`）；再對下列每個失敗案例各啟動一個新的轉送代理，只注入一個錯誤，fixture 資料本身不改：
+
+| 案例 | 注入的錯誤 | 預期的 `HEALTH_FAILURES` |
+|---|---|---|
+| `endpoint_missing` | Endpoint 清單移除 `order` | `order_endpoint=invalid` |
+| `getorder_mock_missing` | Mock 清單移除 `getOrder` | `order_mocks=invalid`（訊息含 `key=('getOrder', 'A001')`） |
+| `getorderstatus_mock_missing` | Mock 清單移除 `getOrderStatus` | `order_mocks=invalid`（訊息含 `key=('getOrderStatus', 'A001')`） |
+| `wsdl_operation_missing` | WSDL 中 `getOrderStatus` operation 改名 | `order_wsdl=invalid` |
+| `getorder_a001_wrong` | `getOrder(A001)` 回應的 `status` 改為 `CANCELLED` | `order_get=invalid` |
+| `getorderstatus_a001_wrong` | `getOrderStatus(A001)` 回應的 `status` 改為 `CANCELLED` | `order_status=invalid` |
+| `b999_http_200` | B999 Fault 改回 HTTP 200 | `order_fault_status=200` |
+| `b999_faultcode_notserver` | B999 的 faultcode 改為 `NotServer` | `order_fault=invalid` |
+
+每個失敗案例都必須結束碼非 0、`HEALTH_FAILURES` 恰為預期項目、含對應的失敗訊息、沒有輸出 `HEALTHY`，而且代理確實套用了注入（否則案例不算通過）。各案例輸出以 `HEALTH_CASE_LOG_BEGIN`／`END <案例>` 夾住印在 stdout，並保存為 `health-<案例>.log`；結果行為 `HEALTH_CASE_RESULT case=<案例> exit=<結束碼>`，通過時輸出 `HEALTH_CASE_PASS <案例>`，全部通過後輸出 `HEALTH_COUNTEREXAMPLES_PASS healthy=2 failures=8`；任一項不符時以 `E2E_HEALTH_CASE_FAILED <案例>` 及結束碼 16 中止。
 
 沙箱瀏覽器程式另把每個模式的 PNG 截圖與 WebM 錄影寫入 `nextjs-dynamic-api-manager/test-results/sandbox-main/`、`sandbox-fixtures/`、`sandbox-zero/`；先關閉 browser context，待錄影完成寫入後才關閉 browser。`qa/sandbox-e2e.sh` 不論成功或失敗都會執行結束處理：若 `AI_TEAM_E2E_ARTIFACTS` 已設定且非空，只把 `test-results` 下的 `.png`、`.webm` 依原相對子目錄複製到指定目錄；未設定、空字串或來源目錄不存在時略過。複製或清理發生錯誤不會覆蓋原本的測試結束碼，其他副檔名也不會複製。
 
