@@ -2,6 +2,117 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+
+// --- SOAP structural assertions (pure functions, exported for offline counterexamples) ---
+const SOAP11_NS = 'http://schemas.xmlsoap.org/soap/envelope/';
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
+const decodeXml = s => s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-z]+);/g, (raw, e) => {
+  if (e[0] === '#') return String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10));
+  if (!(e in ENTITIES)) throw new Error(`XML: unknown entity ${raw}`);
+  return ENTITIES[e];
+});
+// Minimal namespace-aware XML parser: elements, attributes, text, CDATA, comments and PIs.
+// DOCTYPE is rejected. Each element: { ns, local, prefix, attrs, children }; text: { text }.
+function parseXml(xml) {
+  const doc = { children: [] };
+  const stack = [{ node: doc, scope: { xml: XML_NS } }];
+  const tagRe = /<([^\s/>]+)((?:\s+[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/y;
+  const attrRe = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  const split = qname => { const at = qname.indexOf(':'); return at < 0 ? ['', qname] : [qname.slice(0, at), qname.slice(at + 1)]; };
+  let i = 0;
+  const until = (token, from) => { const end = xml.indexOf(token, from); if (end < 0) throw new Error(`XML: unterminated ${token} at ${from}`); return end; };
+  while (i < xml.length) {
+    const top = stack[stack.length - 1];
+    if (xml.startsWith('<?', i)) { i = until('?>', i) + 2; continue; }
+    if (xml.startsWith('<!--', i)) { i = until('-->', i) + 3; continue; }
+    if (xml.startsWith('<![CDATA[', i)) { const end = until(']]>', i); top.node.children.push({ text: xml.slice(i + 9, end) }); i = end + 3; continue; }
+    if (xml.startsWith('<!', i)) throw new Error('XML: DOCTYPE/declarations are not allowed');
+    if (xml.startsWith('</', i)) {
+      const end = until('>', i);
+      const name = xml.slice(i + 2, end).trim();
+      if (stack.length === 1 || top.node.qname !== name) throw new Error(`XML: mismatched end tag </${name}>`);
+      stack.pop();
+      i = end + 1;
+      continue;
+    }
+    if (xml[i] === '<') {
+      tagRe.lastIndex = i;
+      const m = tagRe.exec(xml);
+      if (!m) throw new Error(`XML: malformed tag at ${i}`);
+      const scope = { ...top.scope };
+      const rawAttrs = [];
+      for (const a of m[2].matchAll(attrRe)) {
+        const value = decodeXml(a[2] ?? a[3]);
+        if (a[1] === 'xmlns') scope[''] = value;
+        else if (a[1].startsWith('xmlns:')) scope[a[1].slice(6)] = value;
+        else rawAttrs.push([a[1], value]);
+      }
+      const [prefix, local] = split(m[1]);
+      if (prefix && !(prefix in scope)) throw new Error(`XML: undeclared prefix ${prefix}`);
+      const node = { qname: m[1], prefix, local, ns: scope[prefix] || null, scope, attrs: rawAttrs, children: [] };
+      top.node.children.push(node);
+      if (!m[3]) stack.push({ node, scope });
+      i = tagRe.lastIndex;
+      continue;
+    }
+    const next = xml.indexOf('<', i);
+    const end = next < 0 ? xml.length : next;
+    top.node.children.push({ text: decodeXml(xml.slice(i, end)) });
+    i = end;
+  }
+  if (stack.length !== 1) throw new Error(`XML: unclosed element <${stack[stack.length - 1].node.qname}>`);
+  const roots = elementsOf(doc);
+  if (roots.length !== 1) throw new Error(`XML: expected one root element, got ${roots.length}`);
+  return roots[0];
+}
+const elementsOf = node => node.children.filter(c => 'local' in c);
+const textOf = node => node.children.filter(c => 'text' in c).map(c => c.text).join('');
+const qn = el => `{${el.ns ?? ''}}${el.local}`;
+// Compare namespace + local name recursively; child element list must match exactly
+// (missing, extra or reordered fields fail) and leaf text must be identical.
+function assertSameElement(actual, expected, where) {
+  assert.equal(qn(actual), qn(expected), `${where}: element name/namespace`);
+  const actualKids = elementsOf(actual);
+  const expectedKids = elementsOf(expected);
+  assert.deepEqual(actualKids.map(qn), expectedKids.map(qn), `${where}: child elements of ${qn(expected)}`);
+  if (expectedKids.length === 0) {
+    assert.equal(textOf(actual), textOf(expected), `${where}/${expected.local}: value`);
+    return;
+  }
+  assert.equal(textOf(actual).trim(), '', `${where}/${expected.local}: unexpected mixed text`);
+  expectedKids.forEach((kid, n) => assertSameElement(actualKids[n], kid, `${where}/${expected.local}`));
+}
+function soapBodyElements(responseText, label) {
+  const envelope = parseXml(responseText);
+  assert.equal(qn(envelope), `{${SOAP11_NS}}Envelope`, `${label}: root must be SOAP 1.1 Envelope`);
+  const bodies = elementsOf(envelope).filter(el => qn(el) === `{${SOAP11_NS}}Body`);
+  assert.equal(bodies.length, 1, `${label}: Envelope must contain exactly one Body`);
+  return elementsOf(bodies[0]);
+}
+// Success: Body holds exactly one element that structurally equals the expected Mock XML.
+function assertSoapSuccess(responseText, expectedXml, label) {
+  const kids = soapBodyElements(responseText, label);
+  assert.equal(kids.length, 1, `${label}: Body must contain exactly one response element`);
+  assertSameElement(kids[0], parseXml(expectedXml), label);
+}
+// Fault: Body/Fault (SOAP 1.1); faultcode QName local part === 'Server'; faultstring exact.
+function assertSoapFault(responseText, expectedFaultString, label) {
+  const kids = soapBodyElements(responseText, label);
+  assert.equal(kids.length, 1, `${label}: Body must contain exactly one element`);
+  assert.equal(qn(kids[0]), `{${SOAP11_NS}}Fault`, `${label}: Body element must be SOAP Fault`);
+  const pick = name => {
+    const found = elementsOf(kids[0]).filter(el => el.local === name);
+    assert.equal(found.length, 1, `${label}: Fault must contain exactly one ${name}`);
+    return found[0];
+  };
+  const faultcode = textOf(pick('faultcode')).trim();
+  assert.equal(faultcode.slice(faultcode.lastIndexOf(':') + 1), 'Server', `${label}: faultcode local part (got ${faultcode})`);
+  assert.equal(textOf(pick('faultstring')), expectedFaultString, `${label}: faultstring`);
+}
+module.exports = { parseXml, assertSoapSuccess, assertSoapFault };
+if (require.main !== module) return;
+
 const { chromium, expect } = require(process.env.AI_TEAM_E2E_PLAYWRIGHT);
 const base = process.env.AI_TEAM_E2E_BASE;
 const mode = process.env.AI_TEAM_E2E_MODE;
@@ -100,20 +211,17 @@ async function scenario(name, action) {
       const envelope = (operation, orderId) => `<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ord="http://order.sample.com/"><soapenv:Header/><soapenv:Body><ord:${operation}Request><ord:orderId>${orderId}</ord:orderId></ord:${operation}Request></soapenv:Body></soapenv:Envelope>`;
       const getOrder = await soap(envelope('GetOrder', 'A001'));
       assert.equal(getOrder.status, 200);
-      const getOrderText = await getOrder.text();
-      for (const value of ['A001', 'SHIPPED', '1280.00']) assert.ok(getOrderText.includes(value), `getOrder response missing ${value}`);
+      // Parse the SOAP Envelope and compare the Body response element (namespace,
+      // name, every child field and value) with the seeded Mock; prefixes are not fixed.
+      assertSoapSuccess(await getOrder.text(), expectedMocks.get('getOrder\0A001'), 'getOrder/A001');
       const getStatus = await soap(envelope('GetOrderStatus', 'A001'));
       assert.equal(getStatus.status, 200);
-      const getStatusText = await getStatus.text();
-      for (const value of ['SHIPPED', '2026-11-02T10:30:00']) assert.ok(getStatusText.includes(value), `getOrderStatus response missing ${value}`);
+      assertSoapSuccess(await getStatus.text(), expectedMocks.get('getOrderStatus\0A001'), 'getOrderStatus/A001');
       const fault = await soap(envelope('GetOrder', 'B999'));
       assert.equal(fault.status, 500);
-      const faultText = await fault.text();
-      // SOAP 1.1 faultcode may carry namespace declarations and a QName prefix
-      // (e.g. <faultcode xmlns:SOAP-ENV="...">SOAP-ENV:Server</faultcode>); the
-      // local part must still be exactly Server.
-      assert.match(faultText, /<faultcode\b[^>]*>\s*(?:[\w.-]+:)?Server\s*<\/faultcode>/);
-      assert.ok(faultText.includes('No active mock response: publishUri=order, method=getOrder, condition=B999'));
+      // faultcode is a QName (prefix optional, may carry xmlns attributes): local part must be
+      // exactly Server; faultstring element text must equal the full message.
+      assertSoapFault(await fault.text(), 'No active mock response: publishUri=order, method=getOrder, condition=B999', 'getOrder/B999');
     });
     await scenario('real-parallel-lists', async () => {
       for (let batch = 0; batch < 16; batch++) {

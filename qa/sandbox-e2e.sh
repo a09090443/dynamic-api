@@ -53,7 +53,7 @@ trap 'exit 130' INT
 # fixture, used solely for the health.sh counterexamples below.
 [[ ${AI_TEAM_E2E_EXPECTED_HEAD:-} =~ ^[0-9a-f]{40,64}$ ]] || { echo 'E2E_EXPECTED_HEAD_INVALID'; exit 10; }
 echo '69dc07b084baebbffeb55f07ed74c4c874a3ee911cfd3c1a8f1e11b36cbb5a18  qa/source-fingerprint.py' | sha256sum -c - >/dev/null
-echo 'c57f4a810120db28e122dd67e0d153261d3d30c938b4d25167a6f6e29ff8add1  qa/sandbox-check.cjs' | sha256sum -c - >/dev/null
+echo '6f1ad816ac1675301877a10c8d1a08d1bacd6d8689f0aca5dc9aa150f8b8b7d2  qa/sandbox-check.cjs' | sha256sum -c - >/dev/null
 state="${AI_TEAM_SANDBOX_HOME:?}/dynamic-api"
 run="${AI_TEAM_OPERATION_ID:?}"
 [[ $run =~ ^[0-9a-f]{32}$ ]] || exit 11
