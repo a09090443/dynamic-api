@@ -126,7 +126,7 @@ java -jar backend-0.0.1-SNAPSHOT.jar --jar.file.dir=/opt/dam/jars/ --log.base=/v
 
 管理者可在隔離沙箱部署本次提交後，執行已釘選 SHA-256 的 `qa/sandbox-e2e.sh`。透過協調器的 sandbox-e2e 操作，執行器會從同一提交封裝 Runner，並傳入 `AI_TEAM_E2E_EXPECTED_HEAD`。
 
-`ai-team-sandbox/start.sh` 沿用已保存的 PostgreSQL 設定與容器契約。候選容器替換前，腳本會從現行容器的 inspect 結果重建回復定義，完整保留 named volumes、bind mounts（含唯讀屬性）、所有連接網路與原 command。腳本會先比對回復定義與 inspect 結果；不一致時以 `ROLLBACK_DEFINITION_INCOMPLETE` 在替換前中止，一致時才輸出 `ROLLBACK_DEFINITION_VERIFIED mounts=<數量> networks=<網路清單>`。這項替換前檢查不等於已實際演練「替換後失敗→回復」。
+`ai-team-sandbox/start.sh` 沿用已保存的 PostgreSQL 設定與容器契約。替換容器前，腳本會以管理 API 記下既有資料的部署前狀態：`GET /api/getControllers` 的 RESTful 服務清單，以及 `POST /common/getResponseList`（`{"publishUri":"company","serviceType":"RESTFUL"}`）的 company Mock 清單。部署前查不到任何 company Mock 時，以 `COMPANY_MOCKS_MISSING_BEFORE` 及結束碼 41 中止，不會當成通過。候選容器就緒後再查一次並比對：RESTful 服務比對 `id`、`publishUri`、`classPath`、`isActive`、`jarFileId`，一致時輸出 `CONTROLLERS_PRESERVED count=<數量>`；company Mock 逐筆比對 `id`、`publishUri`、`method`、`condition`、`responseContent`、`serviceType`（回應不含此欄，由查詢條件固定為 `RESTFUL`）與 `isActive`，以及整筆回應內容，筆數與每筆都一致時輸出 `COMPANY_MOCKS_PRESERVED count=<數量>`，否則輸出 `COMPANY_MOCK_STATE_CHANGED` 並以結束碼 42 失敗、觸發映像回復。候選容器替換前，腳本會從現行容器的 inspect 結果重建回復定義，完整保留 named volumes、bind mounts（含唯讀屬性）、所有連接網路與原 command。腳本會先比對回復定義與 inspect 結果；不一致時以 `ROLLBACK_DEFINITION_INCOMPLETE` 在替換前中止，一致時才輸出 `ROLLBACK_DEFINITION_VERIFIED mounts=<數量> networks=<網路清單>`。這項替換前檢查不等於已實際演練「替換後失敗→回復」。
 
 每次部署也會從 `endpoints/order-endpoint` 建置 `order-endpoint-1.0-plain.jar`，檢查實作類別位於 JAR 根目錄且沒有 `BOOT-INF/` 或 `com/dynamicapi/`，再以管理 API 冪等準備沙箱的 SOAP 範例：
 

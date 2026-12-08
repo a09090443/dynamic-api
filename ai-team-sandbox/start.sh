@@ -386,6 +386,23 @@ DOCKERFILE
 docker build --tag "${image_ref}" "${tmp}/image"
 fi
 api controllers_before "${tmp}/controllers-before.json" "${base_url}/api/getControllers"
+# Snapshot the existing company RESTful Mocks before any container change.  The
+# list API filters by serviceType, so serviceType is fixed by the request and
+# recorded with each row for the before/after comparison below.
+company_mock_query='{"publishUri":"company","serviceType":"RESTFUL"}'
+api company_mocks_before "${tmp}/company-mocks-before.json" --request POST --header 'Content-Type: application/json' \
+  --data "${company_mock_query}" "${base_url}/common/getResponseList"
+if ! python3 - "${tmp}/company-mocks-before.json" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+if not rows:
+    raise SystemExit("COMPANY_MOCKS_MISSING_BEFORE: no company RESTFUL Mock exists before deployment")
+print(f"COMPANY_MOCKS_BEFORE count={len(rows)}")
+PY
+then
+  echo "COMPANY_MOCKS_MISSING_BEFORE" >&2
+  exit 41
+fi
 # Verify the rollback definition before arming rollback, so an incomplete
 # definition is rejected without ever recreating the running container.
 if ! python3 - "${tmp}/container-inspect.json" "${rollback_compose_file}" "${service_name}" <<'PY'
@@ -460,6 +477,39 @@ if before != after:
     raise SystemExit("CONTROLLER_STATE_CHANGED")
 print(f"CONTROLLERS_PRESERVED count={len(after)}")
 CHECK
+
+api company_mocks_after "${tmp}/company-mocks-after.json" --request POST --header 'Content-Type: application/json' \
+  --data "${company_mock_query}" "${base_url}/common/getResponseList"
+if ! python3 - "${tmp}/company-mocks-before.json" "${tmp}/company-mocks-after.json" <<'CHECK'
+import json, sys
+FIELDS = ("id","publishUri","method","condition","responseContent","serviceType","isActive")
+def state(path):
+    rows = json.load(open(path,encoding="utf-8")).get("data") or []
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("id") in (None, "") or row.get("id") in result:
+            raise SystemExit(f"COMPANY_MOCK_STATE_CHANGED: invalid or duplicate id in {path}: {row}")
+        # The response DTO omits serviceType; the request filter fixes it.
+        if row.get("serviceType", "RESTFUL") != "RESTFUL":
+            raise SystemExit(f"COMPANY_MOCK_STATE_CHANGED: unexpected serviceType {row}")
+        item = dict(row, serviceType="RESTFUL")
+        result[item["id"]] = (tuple(json.dumps(item.get(key), sort_keys=True) for key in FIELDS),
+                              json.dumps(item, sort_keys=True))
+    return result
+before, after = map(state, sys.argv[1:])
+if not before:
+    raise SystemExit("COMPANY_MOCK_STATE_CHANGED: no company Mock recorded before deployment")
+if before != after:
+    missing = sorted(set(before) - set(after))
+    added = sorted(set(after) - set(before))
+    changed = sorted(key for key in set(before) & set(after) if before[key] != after[key])
+    raise SystemExit(f"COMPANY_MOCK_STATE_CHANGED: missing={missing} added={added} changed={changed}")
+print(f"COMPANY_MOCKS_PRESERVED count={len(after)}")
+CHECK
+then
+  echo "COMPANY_MOCK_STATE_CHANGED" >&2
+  exit 42
+fi
 
 # Add the SOAP example only after the candidate is ready and all existing
 # RESTful registrations have been proved unchanged.  Existing records are
