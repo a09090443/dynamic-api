@@ -117,6 +117,7 @@ set +e
 "$order_gradle" --offline --no-daemon -p "$order_src" clean jar > "$output/order-jar-build.log" 2>&1
 order_build_exit=$?
 set -e
+echo "$order_build_exit" > "$output/order-jar-build.rc"
 echo "E2E_ORDER_JAR_BUILD mode=offline exit=$order_build_exit log=$output/order-jar-build.log"
 (( order_build_exit == 0 )) || { tail -n 60 "$output/order-jar-build.log"; echo 'E2E_ORDER_JAR_OFFLINE_BUILD_FAILED'; exit 17; }
 order_artifact="$output/order-endpoint-1.0-plain.jar"
@@ -343,13 +344,20 @@ stop_health_proxy() {
   wait "$stub_pid" 2>/dev/null || true
   stub_pid=''
 }
+# Every case is recorded (name|injected fault|expectation) so the end-of-run evidence summary
+# can re-read each case's own log and exit code from disk.
+health_manifest="$output/health-cases.txt"
+rm -f -- "$health_manifest"
 # run_health_case <case> <target> <expected HEALTH_FAILURES list or "healthy"> [marker]
 run_health_case() {
-  local case="$1" target="$2" expected="$3" marker="${4:-}" log="$output/health-$1.log" rc
+  local case="$1" target="$2" expected="$3" marker="${4:-}" log="$output/health-$1.log" rc inject
+  if [[ $expected == healthy ]]; then inject=none; else inject="$case"; fi
+  printf '%s|%s|%s\n' "$case" "$inject" "$expected" >> "$health_manifest"
   set +e
   HEALTH_ORDER_BASE_URL="$target" bash ai-team-sandbox/health.sh > "$log" 2>&1
   rc=$?
   set -e
+  echo "$rc" > "$output/health-$case.rc"
   echo "HEALTH_CASE_LOG_BEGIN $case"; cat "$log"; echo "HEALTH_CASE_LOG_END $case"
   echo "HEALTH_CASE_RESULT case=$case exit=$rc"
   if [[ $expected == healthy ]]; then
@@ -399,5 +407,62 @@ for mode in main fixtures zero; do
   echo
   echo "E2E_RESULT_END mode=$mode sha256=$result_sha256"
 done
+# Compact evidence summary at the very end of the output (job records keep only the tail).
+# Everything is re-read from the result files written above; a missing file or any mismatch
+# with the assertions already made fails the run (17 = order JAR, 16 = health cases).
+python3 - "$output" "$work" "${#health_cases[@]}" <<'PY'
+import hashlib,sys,zipfile
+from pathlib import Path
+out,work,want_failures=Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3])
+jar_bad=[];health_bad=[]
+def text(path,bad):
+    try: return path.read_text(encoding="utf-8")
+    except OSError: bad.append(f"missing={path.name}"); return None
+print("E2E_EVIDENCE_SUMMARY_BEGIN")
+jar=out/"order-endpoint-1.0-plain.jar"
+build_rc=(text(out/"order-jar-build.rc",jar_bad) or "").strip()
+if build_rc!="0": jar_bad.append(f"build_exit={build_rc or 'missing'}")
+listing=text(out/"order-jar-entries.txt",jar_bad)
+try:
+    digest=hashlib.sha256(jar.read_bytes()).hexdigest()
+    with zipfile.ZipFile(jar) as archive: names=[i.filename for i in archive.infolist()]
+except (OSError,zipfile.BadZipFile):
+    jar_bad.append(f"unreadable={jar.name}"); digest="missing"; names=None
+if listing is not None and names is not None and listing.splitlines()!=names: jar_bad.append("entries_listing_differs_from_jar")
+entries=listing.splitlines() if listing is not None else []
+print(f"E2E_ORDER_JAR path={jar} sha256={digest} build_exit={build_rc or 'missing'} entries={len(entries)}")
+required="com/sample/order/webservice/impl/OrderWebServiceImpl.class"
+for kind,entry,count,want in [("required",required,sum(n==required for n in entries),1),
+        ("forbidden","BOOT-INF/",sum(n.startswith("BOOT-INF/") for n in entries),0),
+        ("forbidden","com/dynamicapi/",sum(n.startswith("com/dynamicapi/") for n in entries),0)]:
+    ok=count==want and listing is not None
+    if not ok: jar_bad.append(f"{kind}={entry}")
+    print(f"E2E_ORDER_JAR_ASSERT {kind}={entry} count={count} expected={want} {'PASS' if ok else 'FAIL'}")
+manifest=text(out/"health-cases.txt",health_bad) or ""
+cases=[line.split("|",2) for line in manifest.splitlines() if line]
+healthy_n=sum(c[2]=="healthy" for c in cases if len(c)==3); failure_n=sum(c[2]!="healthy" for c in cases if len(c)==3)
+for parts in cases:
+    if len(parts)!=3: health_bad.append(f"manifest_line={'|'.join(parts)}"); continue
+    case,inject,expected=parts
+    log=text(out/f"health-{case}.log",health_bad); rc=(text(out/f"health-{case}.rc",health_bad) or "").strip()
+    lines=(log or "").splitlines()
+    failures=next((l[len("HEALTH_FAILURES:"):].strip() for l in lines if l.startswith("HEALTH_FAILURES:")),"-")
+    healthy=any("HEALTHY" in l for l in lines)
+    marks=work/f"health-proxy-{case}.applied"
+    applied=marks.is_file()
+    if expected=="healthy":
+        ok=rc=="0" and any(l.startswith("HEALTHY: scope=order ") for l in lines) and failures=="-" and not applied
+    else:
+        ok=(rc.isdigit() and rc!="0" and not healthy and f"HEALTH_FAILURES: {expected}" in lines
+            and applied and case in marks.read_text(encoding="utf-8").splitlines())
+    if log is None or not ok: health_bad.append(case)
+    last=lines[-1] if lines else "-"
+    print(f"E2E_HEALTH_CASE case={case} inject={inject} exit={rc or 'missing'} HEALTH_FAILURES={failures} HEALTHY={'yes' if healthy else 'no'} applied={'yes' if applied else 'no'} {'PASS' if ok and log is not None else 'FAIL'} last_line={last[:160]}")
+if healthy_n!=2 or failure_n!=want_failures: health_bad.append(f"case_count healthy={healthy_n} failures={failure_n}")
+print(f"E2E_HEALTH_CASES healthy={healthy_n} failures={failure_n} expected_healthy=2 expected_failures={want_failures}")
+print("E2E_EVIDENCE_SUMMARY_END")
+if jar_bad: print("E2E_EVIDENCE_SUMMARY_INCONSISTENT order_jar "+" ".join(jar_bad)); raise SystemExit(17)
+if health_bad: print("E2E_EVIDENCE_SUMMARY_INCONSISTENT health "+" ".join(health_bad)); raise SystemExit(16)
+PY
 echo "E2E_ARTIFACTS $output"
 echo "AI_TEAM_SANDBOX_E2E_PASS $AI_TEAM_E2E_EXPECTED_HEAD $count"
