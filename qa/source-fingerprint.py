@@ -10,6 +10,8 @@ ROOTS = ("backend/src/main", "backend/build.gradle", "backend/settings.gradle", 
          "nextjs-dynamic-api-manager/next.config.ts", "nextjs-dynamic-api-manager/next.config.js",
          "nextjs-dynamic-api-manager/next.config.mjs", "nextjs-dynamic-api-manager/tsconfig.json",
          "nextjs-dynamic-api-manager/postcss.config.mjs", "nextjs-dynamic-api-manager/tailwind.config.ts",
+         "endpoints/order-endpoint/src", "endpoints/order-endpoint/build.gradle.kts",
+         "endpoints/order-endpoint/settings.gradle.kts",
          "settings.gradle", "build.gradle", "gradle.properties")
 
 def fingerprint(root=Path(".")):

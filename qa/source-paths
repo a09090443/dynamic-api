@@ -3,3 +3,4 @@ base-jar
 nextjs-dynamic-api-manager
 qa
 ai-team-sandbox
+endpoints/order-endpoint

@@ -15,6 +15,8 @@ postgres_provider_project="ai-team-bestpartner"
 postgres_provider_service="postgres"
 gradle_version="8.7"
 gradle_home="${state_dir}/tools/gradle-${gradle_version}"
+order_project="endpoints/order-endpoint"
+order_jar="${order_project}/build/libs/order-endpoint-1.0-plain.jar"
 
 mkdir -p "${state_dir}"
 test -s "${credential_file}"
@@ -245,17 +247,51 @@ trap 'exit 130' INT
 # A failed candidate and the abandoned project-local PostgreSQL container can
 # Leave containers, volumes, PostgreSQL roles and tables untouched during compilation.
 base_url="http://127.0.0.1:${service_port}/dynamic-api"
+# Management API helper.  Every failure exits non-zero with a marker naming the
+# operation: ORDER_* operations use the ORDER_API_ prefix, the others MANAGER_API_.
+#   <prefix>_TRANSPORT_ERROR op=<label> curl_exit=<n>   curl failed (no HTTP reply)
+#   <label>_HTTP_ERROR: status=<n>                       HTTP status is not 200
+#   <prefix>_PARSE_ERROR op=<label>                      body is not a JSON object
+#   <label>_API_ERROR: code=<n>                          wrapper code is not 200
+# The `|| curl_exit=$?` keeps `set -e` from ending the script inside the command
+# substitution before the transport marker is printed.
 api() {
-  local label="$1" output="$2" status
+  local label="$1" output="$2" status curl_exit=0 prefix=MANAGER_API body=""
   shift 2
-  status="$(curl --silent --show-error --output "${output}" --write-out '%{http_code}' "$@")"
-  [[ "${status}" == 200 ]] || { echo "${label}_HTTP_ERROR: status=${status} body=$(<"${output}")" >&2; exit 20; }
-  python3 - "${output}" "${label}" <<'PY'
+  [[ "${label}" == ORDER_* ]] && prefix=ORDER_API
+  rm -f "${output}"
+  status="$(curl --silent --show-error --output "${output}" --write-out '%{http_code}' "$@")" || curl_exit=$?
+  if (( curl_exit != 0 )); then
+    echo "${prefix}_TRANSPORT_ERROR op=${label} curl_exit=${curl_exit} status=${status:-none}" >&2
+    exit 22
+  fi
+  if [[ "${status}" != 200 ]]; then
+    [[ -f "${output}" ]] && body="$(head -c 2000 "${output}")"
+    echo "${label}_HTTP_ERROR: status=${status} body=${body}" >&2
+    exit 20
+  fi
+  local parse_exit=0
+  python3 - "${output}" "${label}" "${prefix}" <<'PY' || parse_exit=$?
 import json,sys
-d=json.load(open(sys.argv[1],encoding="utf-8"))
+path,label,prefix=sys.argv[1:4]
+try:
+    with open(path,encoding="utf-8") as stream:
+        d=json.load(stream)
+except (OSError,ValueError) as error:
+    print(f"{prefix}_PARSE_ERROR op={label} error={type(error).__name__}: {error}",file=sys.stderr)
+    raise SystemExit(23)
+if not isinstance(d,dict):
+    print(f"{prefix}_PARSE_ERROR op={label} error=body is not a JSON object",file=sys.stderr)
+    raise SystemExit(23)
 if d.get("code") != 200:
-    raise SystemExit(f"{sys.argv[2]}_API_ERROR: code={d.get('code')} message={d.get('message')}")
+    print(f"{label}_API_ERROR: code={d.get('code')} message={d.get('message')}",file=sys.stderr)
+    raise SystemExit(19)
 PY
+  if (( parse_exit != 0 )); then
+    # A crash of the checker itself (any other code) is still reported per step.
+    (( parse_exit == 19 || parse_exit == 23 )) || echo "${prefix}_PARSE_ERROR op=${label} checker_exit=${parse_exit}" >&2
+    exit "${parse_exit}"
+  fi
 }
 
 if [[ "${reuse_candidate}" != true ]]; then
@@ -280,6 +316,24 @@ if [[ ! -x "${gradle_home}/bin/gradle" ]]; then
   curl --fail --location --retry 3 --output "${tmp}/gradle.zip" "https://services.gradle.org/distributions/gradle-${gradle_version}-bin.zip"
   unzip -q "${tmp}/gradle.zip" -d "${state_dir}/tools"
 fi
+
+echo "ORDER_JAR_BUILD_START"
+if ! "${gradle_home}/bin/gradle" --no-daemon -p "${order_project}" clean jar; then
+  echo "ORDER_JAR_BUILD_FAILED" >&2
+  exit 28
+fi
+[[ -s "${order_jar}" ]] || { echo "ORDER_JAR_MISSING: ${order_jar}" >&2; exit 29; }
+if ! jar tf "${order_jar}" > "${tmp}/order-jar-entries.txt"; then
+  echo "ORDER_JAR_LIST_FAILED" >&2
+  exit 30
+fi
+grep -Fxq 'com/sample/order/webservice/impl/OrderWebServiceImpl.class' "${tmp}/order-jar-entries.txt" \
+  || { echo "ORDER_JAR_CLASS_MISSING" >&2; exit 31; }
+if grep -Eq '^(BOOT-INF/|com/dynamicapi/)' "${tmp}/order-jar-entries.txt"; then
+  echo "ORDER_JAR_INVALID_CONTENT" >&2
+  exit 32
+fi
+echo "ORDER_JAR_BUILT: ${order_jar}"
 
 # Build the static management UI with the target's Linux Node.js, because the
 # repository Gradle task references the bundled Windows npm.cmd.  The copy is
@@ -332,6 +386,23 @@ DOCKERFILE
 docker build --tag "${image_ref}" "${tmp}/image"
 fi
 api controllers_before "${tmp}/controllers-before.json" "${base_url}/api/getControllers"
+# Snapshot the existing company RESTful Mocks before any container change.  The
+# list API filters by serviceType, so serviceType is fixed by the request and
+# recorded with each row for the before/after comparison below.
+company_mock_query='{"publishUri":"company","serviceType":"RESTFUL"}'
+api company_mocks_before "${tmp}/company-mocks-before.json" --request POST --header 'Content-Type: application/json' \
+  --data "${company_mock_query}" "${base_url}/common/getResponseList"
+if ! python3 - "${tmp}/company-mocks-before.json" <<'PY'
+import json,sys
+rows=json.load(open(sys.argv[1],encoding="utf-8")).get("data") or []
+if not rows:
+    raise SystemExit("COMPANY_MOCKS_MISSING_BEFORE: no company RESTFUL Mock exists before deployment")
+print(f"COMPANY_MOCKS_BEFORE count={len(rows)}")
+PY
+then
+  echo "COMPANY_MOCKS_MISSING_BEFORE" >&2
+  exit 41
+fi
 # Verify the rollback definition before arming rollback, so an incomplete
 # definition is rejected without ever recreating the running container.
 if ! python3 - "${tmp}/container-inspect.json" "${rollback_compose_file}" "${service_name}" <<'PY'
@@ -406,6 +477,50 @@ if before != after:
     raise SystemExit("CONTROLLER_STATE_CHANGED")
 print(f"CONTROLLERS_PRESERVED count={len(after)}")
 CHECK
+
+api company_mocks_after "${tmp}/company-mocks-after.json" --request POST --header 'Content-Type: application/json' \
+  --data "${company_mock_query}" "${base_url}/common/getResponseList"
+if ! python3 - "${tmp}/company-mocks-before.json" "${tmp}/company-mocks-after.json" <<'CHECK'
+import json, sys
+FIELDS = ("id","publishUri","method","condition","responseContent","serviceType","isActive")
+def state(path):
+    rows = json.load(open(path,encoding="utf-8")).get("data") or []
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("id") in (None, "") or row.get("id") in result:
+            raise SystemExit(f"COMPANY_MOCK_STATE_CHANGED: invalid or duplicate id in {path}: {row}")
+        # The response DTO omits serviceType; the request filter fixes it.
+        if row.get("serviceType", "RESTFUL") != "RESTFUL":
+            raise SystemExit(f"COMPANY_MOCK_STATE_CHANGED: unexpected serviceType {row}")
+        item = dict(row, serviceType="RESTFUL")
+        result[item["id"]] = (tuple(json.dumps(item.get(key), sort_keys=True) for key in FIELDS),
+                              json.dumps(item, sort_keys=True))
+    return result
+before, after = map(state, sys.argv[1:])
+if not before:
+    raise SystemExit("COMPANY_MOCK_STATE_CHANGED: no company Mock recorded before deployment")
+if before != after:
+    missing = sorted(set(before) - set(after))
+    added = sorted(set(after) - set(before))
+    changed = sorted(key for key in set(before) & set(after) if before[key] != after[key])
+    raise SystemExit(f"COMPANY_MOCK_STATE_CHANGED: missing={missing} added={added} changed={changed}")
+print(f"COMPANY_MOCKS_PRESERVED count={len(after)}")
+CHECK
+then
+  echo "COMPANY_MOCK_STATE_CHANGED" >&2
+  exit 42
+fi
+
+# Add the SOAP example only after the candidate is ready and all existing
+# RESTful registrations have been proved unchanged.  Existing records are
+# reused only when every immutable field and the uploaded JAR digest match.
+# The steps live in prepare-order.sh so the pinned E2E runner can exercise the
+# same code against a disposable fixture; its non-zero exit code propagates
+# here and keeps the rollback trap armed.
+ORDER_BASE_URL="${base_url}" ORDER_JAR="${order_jar}" ORDER_APP_CONTAINER="${container_id}" \
+ORDER_PG_CONTAINER="${postgres_provider_id}" ORDER_PG_USER="${POSTGRES_USER}" ORDER_PG_DB="${POSTGRES_DB}" \
+ORDER_PG_PASSWORD="${POSTGRES_PASSWORD}" bash ai-team-sandbox/prepare-order.sh
+
 for suffix in /wsdl /wsdl/; do
   status="$(curl --silent --show-error --output "${tmp}/wsdl.html" --write-out '%{http_code}' "${base_url}${suffix}")"
   [[ "${status}" == 200 ]] && grep -q '<html' "${tmp}/wsdl.html" || { echo "WSDL_ROUTE_FAILED: ${suffix} HTTP ${status}" >&2; exit 21; }
