@@ -15,7 +15,7 @@ sidebar_label: 3.2 Endpoint 管理
 | 觸發者 | 管理介面、`POST /ws/saveWebService` |
 | 輸入 | `publishUri`、`beanName`、`classPath`（皆必填）、`jarFileId`、`ignoreCdata`（選填，預設 false） |
 | 後置條件 | `ENDPOINT` 新增一筆，`IS_ACTIVE=0`；引用的 JAR 狀態改為 `A` |
-| 業務規則 | 1. 三個必填欄位任一為空回應 `code=400`<br/>2. `publishUri` 為主鍵，不可重複<br/>3. `jarFileId` 必須存在，否則失敗 |
+| 業務規則 | 1. 三個必填欄位任一為空回應 `code=400`<br/>2. `publishUri` 為主鍵，不可重複（已知問題 KI-07：目前重複時會覆寫既有設定而不是拒絕）<br/>3. `jarFileId` 必須存在，否則失敗 |
 | 驗收標準 | ✅ 新增後清單出現該筆且為停用<br/>❌ 缺欄位回應 400；`jarFileId` 不存在時回應錯誤 |
 
 ## FR-EP-002 啟用 Endpoint

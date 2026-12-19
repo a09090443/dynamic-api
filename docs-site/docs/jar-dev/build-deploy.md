@@ -53,6 +53,10 @@ curl -X POST http://localhost:8080/dynamic-api/common/saveMockResponse \
 curl "http://localhost:8080/dynamic-api/common/switchResponse?id=<回應ID>&isActive=true"
 ```
 
+:::warning Publish URI 重複時會覆寫
+`saveController`／`saveWebService` 遇到已存在的 Publish URI 不會報錯，而是覆寫原設定。建立前請先用 `GET /api/getControllers` 或 `GET /ws/getEndpoints` 確認沒有同名服務；要替換既有服務的 JAR 請改用 `updateController`／`updateWebService`。
+:::
+
 SOAP 服務改用 `/ws/saveWebService`（多一個 `beanName`、可選 `ignoreCdata`）與 `/ws/switchWebService`。完整規格見 [管理 API](../sdd/api/conventions.md)。
 
 :::note 上傳後的檔名

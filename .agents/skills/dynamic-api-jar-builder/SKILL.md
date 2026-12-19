@@ -25,7 +25,8 @@ argument-hint: '[API 文件或 WSDL 路徑，以及 publishUri、套件名稱等
    - 只在缺少的資訊會改變公開路徑、類別路徑、SOAP 契約或 Mock 比對方式時追問；其他情況採用清楚且一致的預設，並在交付摘要列出。
 
 2. **載入專案規範與範本**
-   - 修改 `endpoints/**` 或 `restfuls/**` 前先讀 `.claude/rules/sample-jars.md`。
+   - 產生或修改 JAR 專案前先讀 `.claude/rules/sample-jars.md`（專案放在其他目錄時也適用）。
+   - 依其中「先求簡單、符合規格」一節決定實作範圍：契約必須符合規格，文件中的效能與資安細節預設不實作，也不逐項追問；略過項目列入交付摘要。
    - 依服務類型參考：
      - REST：`docs-site/docs/jar-dev/restful-jar.md`、`restfuls/company-restful/`
      - SOAP：`docs-site/docs/jar-dev/endpoint-jar.md`、`endpoints/company-endpoint/`
@@ -86,7 +87,7 @@ argument-hint: '[API 文件或 WSDL 路徑，以及 publishUri、套件名稱等
    - 列出新建/修改的主要檔案、建置命令、JAR 的完整相對路徑、驗證結果及未涵蓋的規格。
    - 列出已更新的 Postman 檔案路徑（`postman/Endpoints.postman_collection.json`），以及新增的資料夾與每個請求名稱。
    - REST 註冊要提供 `publishUri` 和 Controller `classPath`；SOAP 註冊要提供 `publishUri`、`beanName` 和實作類別 `classPath`。
-   - 說明打包只會產生 JAR，不會自動上傳、建立或啟用服務。上傳後仍需在管理介面或管理 API 建立設定、啟用服務、建立並啟用 Mock 回應，最後呼叫 endpoint 驗證。
+   - 說明打包只會產生 JAR，不會自動上傳、建立或啟用服務。上傳後仍需在管理介面或管理 API 建立設定、啟用服務、建立並啟用 Mock 回應，最後呼叫 endpoint 驗證；使用者要接著註冊新服務時改用 `dynamic-api-jar-registrar`，要更新既有服務時改用 `dynamic-api-jar-updater`。
    - 交付時必須提供產出服務的呼叫方法。主機與 port 使用使用者提供的值；未提供時明確標示採用預設 `http://localhost:8080`。每個操作都要標出命中 Mock 回應用的 `method` 與 `condition`。
    - **RESTful JAR（API 呼叫方法）**：逐一列出每個操作的
      - HTTP 方法；

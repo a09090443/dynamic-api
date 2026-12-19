@@ -13,7 +13,7 @@ sidebar_label: 管理 RESTful
 
 | 欄位 | 必填 | 說明 |
 |---|---|---|
-| 發布名稱 (Publish URI) | 是 | 必須等於 Controller 類別 `@RequestMapping` 路徑的第一段，例如 `/company` → `company`。不可與現有 RESTful 重複。 |
+| 發布名稱 (Publish URI) | 是 | 必須等於 Controller 類別 `@RequestMapping` 路徑的第一段，例如 `/company` → `company`。必須是新的 Publish URI；與現有 RESTful 相同時會直接覆寫該筆設定（[已知問題](./endpoint.md#新增-endpoint)）。 |
 | Class 路徑 | 是 | Controller 類別完整名稱，例如 `com.company.controller.CompanyController`。 |
 | JAR 檔案 | 新增時實際必填 | 請上傳 `-plain.jar`。 |
 

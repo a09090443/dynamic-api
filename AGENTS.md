@@ -6,6 +6,10 @@
 
 Dynamic API Manager 是一套 Mock API 伺服器：在執行期從上傳的 JAR 動態發布 SOAP Web Service（Apache CXF）與 Spring `@RestController`，不需重啟；服務被呼叫時，JAR 程式以 `publishUri`、`method`、`condition` 從 SQLite 查出預設的回應內容。
 
+## 依正式 API 文件製作 Mock API（必須遵守）
+
+本專案是模擬 API 的平台。收到正式 API 文件時，先以最簡單的方式做出**符合規格契約**（路徑、方法、欄位、格式、狀態碼）的 API；文件中關於效能與資安的細節預設不實作，只在交付時簡短列出略過項目，使用者明確要求才加入。判斷標準見 `.claude/rules/sample-jars.md`。
+
 ## 回答功能問題的流程（必須遵守）
 
 凡是詢問系統功能、行為、用法的問題：
@@ -65,6 +69,16 @@ Dynamic API Manager 是一套 Mock API 伺服器：在執行期從上傳的 JAR 
 | `docs-site/**` | `.claude/rules/docs-site.md` |
 
 （`backend/...` 代表 `backend/src/main/java/com/dynamicapi/`）
+
+## Skills
+
+主本在 `.agents/skills/`（Codex 讀取），`.claude/skills/` 放同名複本給 Claude Code 自動載入（`core.symlinks=false`，不用 symlink）。修改或新增 skill 時改主本，再複製到 `.claude/skills/`，以 `diff -rq .agents/skills/<name> .claude/skills/<name>` 確認一致。
+
+| Skill | 用途 |
+|---|---|
+| `dynamic-api-jar-builder` | 從 API 文件／WSDL 產生並建置 JAR |
+| `dynamic-api-jar-registrar` | 把 JAR 註冊成新服務（上傳、建立、啟用、Mock 回應、驗證） |
+| `dynamic-api-jar-updater` | 替換既有服務的 JAR |
 
 ## 模組
 

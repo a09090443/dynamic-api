@@ -30,7 +30,7 @@ sidebar_label: 管理 Endpoint
 
 | 欄位 | 必填 | 說明 |
 |---|---|---|
-| 發布名稱 (Publish URI) | 是 | 服務路徑，例如 `company` → `/dynamic-api/webservice/company`。不可與現有 Endpoint 重複（資料表主鍵）。 |
+| 發布名稱 (Publish URI) | 是 | 服務路徑，例如 `company` → `/dynamic-api/webservice/company`。必須是新的 Publish URI。**系統不會擋重複**：與現有 Endpoint 相同時會直接覆寫該筆設定（見下方已知問題）。 |
 | Bean 名稱 | 是 | 註冊到 Spring 容器的名稱，例如 `companyWebServiceImpl`。請避免與系統內建 Bean 同名，否則會覆蓋掉它。 |
 | Class 路徑 | 是 | 實作類別的完整名稱，例如 `com.company.webservice.impl.CompanyWebServiceImpl`。 |
 | JAR 檔案 | 新增時實際必填 | 表單不會擋，但沒有 JAR 時後端會回報「找不到對應的 Jar 檔案」。請上傳 `-plain.jar`。 |
@@ -43,6 +43,10 @@ sidebar_label: 管理 Endpoint
 ```
 http://localhost:8080/dynamic-api/webservice/{publishUri}?wsdl
 ```
+
+:::warning 已知問題：Publish URI 重複時會覆寫既有 Endpoint
+新增時若 Publish URI 已存在，系統不會報錯，而是把原本那筆設定改寫成新的 Bean 名稱、Class 路徑與 JAR，並設為停用。**新增前請先在清單確認 Publish URI 沒有被使用**；要替換既有服務的 JAR，請用「編輯」。
+:::
 
 ## 啟用與停用
 

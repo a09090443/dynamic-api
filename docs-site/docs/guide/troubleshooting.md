@@ -124,5 +124,6 @@ Next.js 開發模式與 Docusaurus 預設都用 3000，請以 `npm start -- --po
 | 6 | `test-api` 頁面呼叫 `/api/dynamic-api/ws/getEndpoints` | 該頁在兩種模式下都無法取得資料 | 不使用該頁 |
 | 7 | 刪除 Endpoint / RESTful 不會刪除其 Mock 回應 | 資料殘留 | 需要時手動刪除回應 |
 | 8 | 編輯 Mock 回應後會變成停用且 ID 改變 | 容易誤以為回應失效 | 編輯後重新啟用 |
+| 9 | 新增 Endpoint／RESTful 時 Publish URI 重複會覆寫既有設定，不會報錯 | 原服務的 Class 路徑、JAR 被換掉並變成停用 | 新增前先確認清單中沒有同名服務；換 JAR 請用編輯 |
 
 設計層面的技術債與風險整理在 [SDD：設計決策與技術債](../sdd/decisions.md)。

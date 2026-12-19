@@ -16,7 +16,7 @@ RESTful 管理的需求結構與 [Endpoint 管理](./endpoint.md) 對應，以�
 | 觸發者 | 管理介面、`POST /api/saveController` |
 | 輸入 | `publishUri`、`classPath`（必填）、`jarFileId` |
 | 後置條件 | `CONTROLLER` 新增一筆，`IS_ACTIVE=0`；JAR 狀態 `A` |
-| 業務規則 | `publishUri` 為主鍵；缺必填欄位回應 `code=400` |
+| 業務規則 | `publishUri` 為主鍵，不可重複（已知問題 KI-07：目前重複時會覆寫既有設定）；缺必填欄位回應 `code=400` |
 
 ## FR-RS-002 啟用 RESTful
 

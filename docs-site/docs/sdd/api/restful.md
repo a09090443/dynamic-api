@@ -53,7 +53,8 @@ sidebar_label: 5.3 RESTful API
 |---|---|
 | 成功 | `code=200`，`data` 為 ControllerResponseDTO |
 | 必填欄位空白 | `code=400` |
-| 寫入失敗 | `ControllerException("儲存 Controller 失敗")`，HTTP 500 |
+| 寫入失敗（例如 `jarFileId` 不存在） | `ControllerException("儲存 Controller 失敗")`，HTTP 500 |
+| `publishUri` 已存在 | **不會失敗**：`JpaRepository.save()` 對已存在的主鍵執行 merge，直接覆寫原設定並回 `code=200`（KI-07） |
 
 ## POST `/updateController`
 

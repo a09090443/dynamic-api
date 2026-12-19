@@ -27,7 +27,7 @@ argument-hint: '[服務類型、publishUri、已完成的 JAR 路徑]'
 
 1. **確認目標與目前狀態**
    - 從 `docs-site/docs/guide/restful.md`、`docs-site/docs/guide/endpoint.md`、`docs-site/docs/jar-dev/build-deploy.md` 確認當前操作規則；需要 API 欄位時參考 `docs-site/docs/sdd/api/restful.md`、`endpoint.md`、`common.md`。
-   - 先確認管理 API base URL 與服務類型。RESTful 使用 `/dynamic-api/api`，SOAP Endpoint 使用 `/dynamic-api/ws`，共用上傳 API 使用 `/dynamic-api/common`。不要假設主機、port 或環境。
+   - 先確認管理 API base URL 與服務類型。RESTful 使用 `/dynamic-api/api`，SOAP Endpoint 使用 `/dynamic-api/ws`，共用上傳 API 使用 `/dynamic-api/common`。使用者沒有指定主機時，先詢問「是否使用本機預設的 `http://localhost:8080`？」，得到確認才使用；不可在未確認的情況下自行選定主機、port 或環境。
    - 查詢既有服務清單：`GET /api/getControllers` 或 `GET /ws/getEndpoints`。檢查包裝回應的 `code`，依 `publishUri` 找到唯一目標，記錄原始 `id`、`classPath`、`jarFileId`、`isActive`；SOAP 另記錄 `beanName`、`ignoreCdata`。
    - 若服務清單查不到唯一目標、環境不明，或使用者指定值與清單不符，停止變更並請使用者確認。絕不可呼叫 `saveController` 或 `saveWebService` 來替代更新。
 

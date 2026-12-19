@@ -25,6 +25,29 @@ paths:
 - `base.jar` 放在 `src/main/lib/base.jar`，以 `implementation(files(...))` 引用；更新方式見 `.claude/rules/base-jar.md`。
 - 在 `endpoints/` 或 `restfuls/` 新增 RESTful 或 SOAP 服務時，必須在既有的 `postman/Endpoints.postman_collection.json` 中為該服務新增以服務命名的資料夾：RESTful 收錄每個 API 的呼叫請求；SOAP 收錄 WSDL 的 GET 請求與每個 operation 的 POST 請求。不得刪除、改名或覆寫既有項目，且集合必須維持有效的 Postman Collection v2.1 JSON；請求內容與驗證、交付細節依 `.agents/skills/dynamic-api-jar-builder/SKILL.md` 的工作流程第 5～7 步辦理。
 
+## 依正式 API 文件製作時：先求簡單、符合規格
+
+本平台只模擬 API，目的是讓呼叫端能依規格串接並拿到預期回應。收到正式 API 文件（OpenAPI、WSDL、PDF 等）時，第一版以最簡單的方式完成。
+
+**必須符合規格**（呼叫端看得到的契約）：
+
+- 路徑、HTTP 方法／SOAP operation、namespace、內容型別。
+- 請求與回應的欄位名稱、型別、巢狀結構，以及文件定義的狀態碼與錯誤格式。
+
+**預設不實作**（即使文件有詳細描述）：
+
+- 資安：Token／API Key 驗證、簽章驗證、加解密、mTLS、IP 白名單、權限控管、稽核與遮罩。
+- 效能與可用性：快取、限流、逾時、重試、熔斷、非同步、連線池、SLA。
+- 真實商業邏輯：資料庫存取、呼叫外部系統、狀態流轉；不同情境以 `condition` 對應不同的 Mock 回應。
+
+**處理方式**：
+
+- 資安相關的 header 或欄位（例如 `Authorization`、`signature`）若屬於契約，可以宣告接收，但不驗證內容，也不因缺少而拒絕請求；回應中的這類欄位由 Mock 內容提供固定值。
+- 驗證失敗、限流等錯誤情境需要測試時，用 Mock 回應模擬，不寫真正的檢查。
+- 不為此增加額外套件、抽象層或設定。
+- 略過的項目在交付摘要與範例 README 簡短列出；使用者明確要求時才實作。
+- 整個請求或回應本文加密等情況，略過會改變契約，先向使用者確認。
+
 ## 建置
 
 - Gradle toolchain 鎖定 **JDK 17**（`languageVersion = 17`），機器上需要有 JDK 17。

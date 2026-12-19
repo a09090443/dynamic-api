@@ -13,7 +13,7 @@ sidebar_label: 0–1. 文件資訊與簡介
 |---|---|
 | 系統名稱 | Dynamic API Manager |
 | 文件類型 | 軟體需求規格書（SRS） |
-| 版本 | 2.0 |
+| 版本 | 2.1 |
 | 撰寫依據 | `new-frontend` 分支現行程式碼（逆向整理的現況需求），並參考前版 SRS |
 | 對應設計文件 | [設計規格書（SDD）](../sdd/intro.md) |
 

@@ -37,6 +37,7 @@ sidebar_label: 7–8. 驗收與附錄
 | KI-04 | Actuator `show-mappings` 未開放 | FR-RS-008 |
 | KI-05 | 前端建置任務僅支援 Windows | NFR-MNT-04 |
 | KI-06 | `test-api` 頁面呼叫已不存在的代理路徑 | — |
+| KI-07 | 新增 Endpoint／RESTful 時 `publishUri` 重複會覆寫既有設定，不會回報錯誤 | FR-EP-001、FR-RS-001 |
 
 ## 8. 附錄
 
